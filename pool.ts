@@ -8,17 +8,31 @@ export type ModelInfo = {
   variants?: readonly { id: string }[]
 }
 
-export type GroupConfig = { models?: readonly string[]; disabled?: boolean } | readonly string[]
+export type PickupMethod = "random" | "first"
+
+export type TierConfig = {
+  name?: string
+  pickup?: PickupMethod | string
+  pickupMethod?: PickupMethod | string
+  cooldownSeconds?: number
+  disabled?: boolean
+  models?: readonly string[]
+}
+
+export type ResolvedTier = {
+  name: string
+  pickup: PickupMethod
+  cooldownSeconds?: number
+  disabled: boolean
+  models: Ref[]
+}
 
 export type AgentConfig = {
   disabled?: boolean
-  probeCooldownSeconds?: number
-  free?: GroupConfig
-  paid?: GroupConfig
+  tiers?: readonly TierConfig[]
 }
 
 export type PluginOptions = {
-  probeCooldownSeconds?: number
   agents?: Record<string, AgentConfig>
 }
 
@@ -26,16 +40,20 @@ export type Circuit = { openUntil: number }
 
 export type Plan = {
   agent: string
-  group: "free" | "paid"
+  tierIndex: number
+  tierName: string
   candidates: Ref[]
   cursor: number
   current: Ref
   probing: boolean
+  // Failure-episode traversal: tiers are walked circularly starting at
+  // cycleStart; cycle 1 is the wrap-around pass (cooldowns ignored).
+  cycleStart: number
+  cycle: number
+  exhausted: number[]
 }
 
 export type Skip = { ref: Ref; reason: string }
-
-export const DEFAULT_COOLDOWN_SECONDS = 300
 
 export const parseRef = (raw: string): Ref | undefined => {
   const value = raw.trim()
@@ -54,11 +72,10 @@ export const parseRef = (raw: string): Ref | undefined => {
 export const refKey = (ref: Ref) =>
   `${ref.providerID}/${ref.id}${ref.variant ? `#${ref.variant}` : ""}`
 
-export const parseGroup = (group: GroupConfig | undefined): Ref[] => {
-  const models = Array.isArray(group) ? group : group?.models ?? []
+export const parseModels = (models: readonly string[] | undefined): Ref[] => {
   const seen = new Set<string>()
   const refs: Ref[] = []
-  for (const raw of models) {
+  for (const raw of models ?? []) {
     const ref = parseRef(raw)
     if (!ref) continue
     const key = refKey(ref)
@@ -68,9 +85,6 @@ export const parseGroup = (group: GroupConfig | undefined): Ref[] => {
   }
   return refs
 }
-
-export const groupDisabled = (group: GroupConfig | undefined) =>
-  !Array.isArray(group) && group?.disabled === true
 
 export const shuffle = <T>(items: readonly T[], random: () => number = Math.random): T[] => {
   const copy = [...items]
@@ -84,20 +98,67 @@ export const shuffle = <T>(items: readonly T[], random: () => number = Math.rand
 export const validCooldown = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
 
-export type Cooldown = { seconds: number; invalid: ("agent" | "global")[] }
+// Only enabled, non-empty tiers participate, in listed order (low -> high).
+export const resolveTiers = (agent: AgentConfig | undefined): ResolvedTier[] =>
+  (agent?.tiers ?? [])
+    .map((tier, index) => {
+      const pickup = tier.pickup ?? tier.pickupMethod
+      return {
+        name: tier.name?.trim() || `tier${index + 1}`,
+        pickup: pickup === "random" ? ("random" as const) : ("first" as const),
+        cooldownSeconds: tier.cooldownSeconds,
+        disabled: tier.disabled === true,
+        models: parseModels(tier.models),
+      }
+    })
+    .filter((tier) => !tier.disabled && tier.models.length > 0)
 
-export const resolveCooldown = (
-  agent: AgentConfig | undefined,
-  options: PluginOptions,
-): Cooldown => {
-  const invalid: ("agent" | "global")[] = []
-  const agentValue = validCooldown(agent?.probeCooldownSeconds)
-  if (agent?.probeCooldownSeconds !== undefined && agentValue === undefined) invalid.push("agent")
-  if (agentValue !== undefined) return { seconds: agentValue, invalid }
+export const tierCandidates = (
+  tier: ResolvedTier,
+  random: () => number = Math.random,
+): Ref[] => (tier.pickup === "random" ? shuffle(tier.models, random) : [...tier.models])
 
-  const globalValue = validCooldown(options.probeCooldownSeconds)
-  if (options.probeCooldownSeconds !== undefined && globalValue === undefined) invalid.push("global")
-  return { seconds: globalValue ?? DEFAULT_COOLDOWN_SECONDS, invalid }
+// A cooldown only counts above zero; absent/0/invalid means "never probe back".
+export const tierCooldown = (tier: ResolvedTier | undefined): number | undefined => {
+  const seconds = validCooldown(tier?.cooldownSeconds)
+  return seconds !== undefined && seconds > 0 ? seconds : undefined
+}
+
+export type TierAdvance = { tierIndex: number; cycle: number; exhausted: number[] }
+
+// Next tier after `current` in circular order. Completing a pass back at
+// cycleStart starts cycle 1 (wrap, cooldowns ignored besides tier order);
+// completing cycle 1 as well means a full cycle with no success: stop.
+export const advanceTier = (
+  currentTier: number,
+  count: number,
+  cycleStart: number,
+  cycle: number,
+  exhausted: readonly number[],
+): TierAdvance | undefined => {
+  if (count <= 0) return
+  const next = currentTier + 1 >= count ? 0 : currentTier + 1
+  if (next === cycleStart) {
+    return cycle === 0 ? { tierIndex: next, cycle: 1, exhausted: [] } : undefined
+  }
+  if (exhausted.includes(next)) return
+  return { tierIndex: next, cycle, exhausted: [...exhausted] }
+}
+
+// Lowest tier below currentIndex that may be returned to: it must carry its
+// own cooldown > 0 and that cooldown must have expired (or never opened).
+export const eligibleReturnTier = (
+  tiers: readonly ResolvedTier[],
+  currentIndex: number,
+  openUntils: readonly (number | undefined)[],
+  now: number,
+): number | undefined => {
+  for (let i = 0; i < currentIndex && i < tiers.length; i++) {
+    if (tierCooldown(tiers[i]) === undefined) continue
+    const openUntil = openUntils[i] ?? 0
+    if (openUntil === 0 || openUntil <= now) return i
+  }
+  return
 }
 
 export const circuitOpen = (circuit: Circuit | undefined, now: number) =>

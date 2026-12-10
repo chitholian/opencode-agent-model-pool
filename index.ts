@@ -3,24 +3,27 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import {
+  advanceTier,
   circuitHalfOpen,
   circuitOpen,
+  eligibleReturnTier,
   findNext,
-  groupDisabled,
   modelRef,
   orderForRetry,
-  parseGroup,
   refKey,
-  resolveCooldown,
+  resolveTiers,
   sameModel,
   shouldFallback,
-  shuffle,
+  tierCandidates,
+  tierCooldown,
+  validCooldown,
   type AgentConfig,
   type Circuit,
   type ModelInfo,
   type Plan,
   type PluginOptions,
   type Ref,
+  type ResolvedTier,
 } from "./pool"
 
 type SessionInfo = {
@@ -59,7 +62,6 @@ export default Plugin.define({
     const plans = new Map<string, Plan>()
     const building = new Map<string, Promise<Plan | undefined>>()
     const logged = new Set<string>()
-    const cooldownLogged = new Set<string>()
     const controller = new AbortController()
 
     const log = (...parts: unknown[]) => writeLog("INFO", parts)
@@ -80,6 +82,18 @@ export default Plugin.define({
 
     const options = loadOptions()
 
+    for (const [agentName, agent] of Object.entries(options.agents ?? {})) {
+      for (const [index, tier] of (agent.tiers ?? []).entries()) {
+        const pickup = tier.pickup ?? tier.pickupMethod
+        if (pickup !== undefined && pickup !== "random" && pickup !== "first") {
+          warn(`invalid pickup "${pickup}" for ${agentName} tier ${index}; using first`)
+        }
+        if (tier.cooldownSeconds !== undefined && validCooldown(tier.cooldownSeconds) === undefined) {
+          warn(`invalid cooldownSeconds for ${agentName} tier ${index}; ignoring it`)
+        }
+      }
+    }
+
     const warnSkip = (agent: string, ref: Ref, reason: string) => {
       const key = `${agent}|${refKey(ref)}|${reason}`
       if (logged.has(key)) return
@@ -87,34 +101,43 @@ export default Plugin.define({
       warn(`skip ${agent} ${refKey(ref)}: ${reason}`)
     }
 
-    const noteCooldown = (agent: string, cooldown: ReturnType<typeof resolveCooldown>) => {
-      for (const source of cooldown.invalid) {
-        const key = `${agent}|cooldown|${source}`
-        if (cooldownLogged.has(key)) continue
-        cooldownLogged.add(key)
-        warn(`invalid ${source} probeCooldownSeconds for ${agent}; using ${cooldown.seconds}`)
-      }
-    }
+    const circuitKey = (agent: string, tierName: string) =>
+      `circuit/${agent}/${encodeURIComponent(tierName)}`
 
-    const circuitKey = (agent: string) => `circuit/${agent}`
-
-    const readCircuit = async (agent: string): Promise<Circuit> => {
+    const readCircuit = async (agent: string, tierName: string): Promise<Circuit> => {
       try {
-        const value = (await ctx.storage.get(circuitKey(agent))) as Circuit | undefined
+        const value = (await ctx.storage.get(circuitKey(agent, tierName))) as Circuit | undefined
         return value && typeof value.openUntil === "number" && Number.isFinite(value.openUntil)
           ? { openUntil: value.openUntil }
           : { openUntil: 0 }
       } catch (error) {
-        warn(`failed to read circuit for ${agent}:`, error)
+        warn(`failed to read circuit for ${agent}/${tierName}:`, error)
         return { openUntil: 0 }
       }
     }
 
-    const writeCircuit = async (agent: string, circuit: Circuit) => {
+    const writeCircuit = async (agent: string, tierName: string, circuit: Circuit) => {
       try {
-        await ctx.storage.set(circuitKey(agent), circuit)
+        await ctx.storage.set(circuitKey(agent, tierName), circuit)
       } catch (error) {
-        warn(`failed to write circuit for ${agent}:`, error)
+        warn(`failed to write circuit for ${agent}/${tierName}:`, error)
+      }
+    }
+
+    const readCircuits = async (agent: string, tiers: readonly ResolvedTier[]): Promise<number[]> =>
+      Promise.all(tiers.map((tier) => readCircuit(agent, tier.name).then((c) => c.openUntil)))
+
+    const markExhausted = async (agent: string, tier: ResolvedTier) => {
+      const seconds = tierCooldown(tier)
+      await writeCircuit(agent, tier.name, {
+        openUntil: seconds !== undefined ? Date.now() + seconds * 1000 : 0,
+      })
+    }
+
+    const reserveTier = async (agent: string, tier: ResolvedTier) => {
+      const seconds = tierCooldown(tier)
+      if (seconds !== undefined) {
+        await writeCircuit(agent, tier.name, { openUntil: Date.now() + seconds * 1000 })
       }
     }
 
@@ -155,11 +178,6 @@ export default Plugin.define({
       if (!agent) return
       const config = options.agents?.[agent]
       return config && config.disabled !== true ? config : undefined
-    }
-
-    const groupCandidates = (agent: AgentConfig, group: "free" | "paid"): Ref[] => {
-      const refs = parseGroup(agent[group])
-      return group === "free" ? shuffle(refs) : refs
     }
 
     const pick = async (
@@ -205,97 +223,67 @@ export default Plugin.define({
       fresh: boolean,
     ): Promise<Plan | undefined> => {
       const sessionID = session.id
-      const free = groupCandidates(agent, "free")
-      const paid = groupCandidates(agent, "paid")
-      const freeOn = !groupDisabled(agent.free) && free.length > 0
-      const paidOn = !groupDisabled(agent.paid) && paid.length > 0
-      if (!freeOn && !paidOn) return
+      const tiers = resolveTiers(agent)
+      if (!tiers.length) return
 
-      const circuit = await readCircuit(agentName)
       const now = Date.now()
-      const cooldown = resolveCooldown(agent, options)
-      noteCooldown(agentName, cooldown)
+      const circuits = await readCircuits(agentName, tiers)
 
       // After a plugin restart the plan is gone but the session model is still
-      // sticky. Continue from it instead of re-rolling the group.
+      // sticky. Continue from it instead of re-rolling the tier.
       if (!fresh && session.model) {
         const current = session.model
-        const freeRefs = parseGroup(agent.free)
-        if (freeOn && freeRefs.some((ref) => sameModel(ref, current))) {
-          const rest = free.filter((ref) => !sameModel(ref, current))
+        for (let i = 0; i < tiers.length; i++) {
+          const tier = tiers[i]
+          if (!tier.models.some((ref) => sameModel(ref, current))) continue
+          const rest = tierCandidates(tier).filter((ref) => !sameModel(ref, current))
           return {
             agent: agentName,
-            group: "free",
+            tierIndex: i,
+            tierName: tier.name,
             candidates: [current, ...rest],
             cursor: 1,
             current,
             probing: false,
-          }
-        }
-        const paidRefs = parseGroup(agent.paid)
-        if (paidOn && paidRefs.some((ref) => sameModel(ref, current))) {
-          const rest = paid.filter((ref) => !sameModel(ref, current))
-          return {
-            agent: agentName,
-            group: "paid",
-            candidates: [current, ...rest],
-            cursor: 1,
-            current,
-            probing: false,
+            cycleStart: i,
+            cycle: 0,
+            exhausted: [],
           }
         }
       }
 
-      const open = circuitOpen(circuit, now)
-      const halfOpen = circuitHalfOpen(circuit, now)
-      let triedFree = false
+      // Start at the lowest tier whose own cooldown is not still cooling;
+      // if every tier is cooling, use the highest tier anyway.
+      let start = tiers.findIndex((_, i) => !circuitOpen({ openUntil: circuits[i] }, now))
+      if (start < 0) start = tiers.length - 1
+      const probingStart =
+        tiers.length > 1 &&
+        circuitHalfOpen({ openUntil: circuits[start] }, now) &&
+        tierCooldown(tiers[start]) !== undefined
 
-      if (freeOn && (!open || !paidOn)) {
-        triedFree = true
-        const probing = halfOpen && paidOn
-        const picked = await pick(sessionID, agentName, free, 0)
-        if (picked) {
-          if (probing) {
-            await writeCircuit(agentName, { openUntil: now + cooldown.seconds * 1000 })
-          }
-          return {
-            agent: agentName,
-            group: "free",
-            candidates: free,
-            cursor: picked.next,
-            current: picked.ref,
-            probing,
-          }
+      const visited: number[] = []
+      for (let step = 0; step < tiers.length; step++) {
+        const i = (start + step) % tiers.length
+        const tier = tiers[i]
+        const candidates = tierCandidates(tier)
+        const picked = await pick(sessionID, agentName, candidates, 0)
+        if (!picked) {
+          visited.push(i)
+          await markExhausted(agentName, tier)
+          continue
         }
-      }
-
-      if (paidOn) {
-        const picked = await pick(sessionID, agentName, paid, 0)
-        if (picked) {
-          return {
-            agent: agentName,
-            group: "paid",
-            candidates: paid,
-            cursor: picked.next,
-            current: picked.ref,
-            probing: false,
-          }
-        }
-      }
-
-      // If only free is enabled and the circuit is open, use it anyway. There
-      // is no paid group to protect here.
-      if (freeOn && !triedFree) {
-        const picked = await pick(sessionID, agentName, free, 0)
-        if (picked) {
-          return {
-            agent: agentName,
-            group: "free",
-            candidates: free,
-            cursor: picked.next,
-            current: picked.ref,
-            probing: false,
-          }
+        if (probingStart && i === start) await reserveTier(agentName, tier)
+        return {
+          agent: agentName,
+          tierIndex: i,
+          tierName: tier.name,
+          candidates,
+          cursor: picked.next,
+          current: picked.ref,
+          probing: probingStart && i === start,
+          cycleStart: start,
+          cycle: i < start ? 1 : 0,
+          exhausted: visited,
         }
       }
       return
@@ -327,7 +315,7 @@ export default Plugin.define({
       if (!session.model || sameModel(plan.current, session.model)) return
       try {
         await ctx.session.switchModel({ sessionID: session.id, model: modelRef(plan.current) })
-        log(`restored ${plan.group} model agent=${plan.agent} model=${refKey(plan.current)}`)
+        log(`restored ${plan.tierName} model agent=${plan.agent} model=${refKey(plan.current)}`)
       } catch (error) {
         warn(`failed to restore model for ${session.id}:`, error)
       }
@@ -348,7 +336,7 @@ export default Plugin.define({
         const plan = await ensurePlan(fetched, true)
         if (plan) {
           note(
-            `initial session=${session.id} agent=${plan.agent} group=${plan.group} model=${refKey(plan.current)}`,
+            `initial session=${session.id} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
           )
         }
         return
@@ -356,7 +344,7 @@ export default Plugin.define({
       const plan = await ensurePlan(session, true)
       if (plan) {
         note(
-          `initial session=${session.id} agent=${plan.agent} group=${plan.group} model=${refKey(plan.current)}`,
+          `initial session=${session.id} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
         )
       }
     }
@@ -382,40 +370,42 @@ export default Plugin.define({
 
       const plan = await ensurePlan(session)
       if (!plan) return
-      if (groupDisabled(agent[plan.group])) {
+      const tiers = resolveTiers(agent)
+      const currentTier = tiers[plan.tierIndex]
+      if (!currentTier || currentTier.name !== plan.tierName) {
         plans.delete(sessionID)
         return
       }
 
       await syncModel(session, plan)
-      if (plan.group !== "paid") return
-      if (groupDisabled(agent.free)) return
-      const free = groupCandidates(agent, "free")
-      if (!free.length) return
+      if (plan.tierIndex === 0) return
 
-      const circuit = await readCircuit(plan.agent)
+      // Return down only to a lower tier carrying its own cooldown > 0
+      // whose cooldown has expired. Zero-cooldown tiers are re-entered
+      // solely by wrap-around on exhaustion.
       const now = Date.now()
-      const closed = circuit.openUntil === 0
-      const halfOpen = circuitHalfOpen(circuit, now)
-      if (!closed && !halfOpen) return
-
-      const cooldown = resolveCooldown(agent, options)
-      noteCooldown(plan.agent, cooldown)
-      const probing = halfOpen
-      const picked = await pick(sessionID, plan.agent, free, 0)
+      const circuits = await readCircuits(plan.agent, tiers)
+      const target = eligibleReturnTier(tiers, plan.tierIndex, circuits, now)
+      if (target === undefined) return
+      const targetTier = tiers[target]
+      const probing = circuitHalfOpen({ openUntil: circuits[target] }, now)
+      const candidates = tierCandidates(targetTier)
+      const picked = await pick(sessionID, plan.agent, candidates, 0)
       if (!picked) return
-      if (probing) {
-        await writeCircuit(plan.agent, { openUntil: now + cooldown.seconds * 1000 })
-      }
+      if (probing) await reserveTier(plan.agent, targetTier)
       plans.set(sessionID, {
         agent: plan.agent,
-        group: "free",
-        candidates: free,
+        tierIndex: target,
+        tierName: targetTier.name,
+        candidates,
         cursor: picked.next,
         current: picked.ref,
         probing,
+        cycleStart: target,
+        cycle: 0,
+        exhausted: [],
       })
-      log(`paid -> free${probing ? " probe" : ""} agent=${plan.agent} model=${refKey(picked.ref)}`)
+      log(`${currentTier.name} -> ${targetTier.name}${probing ? " probe" : ""} agent=${plan.agent} model=${refKey(picked.ref)}`)
     }
 
     const planForRetry = async (
@@ -423,32 +413,48 @@ export default Plugin.define({
       agent: AgentConfig,
       failed: Ref,
     ): Promise<Plan | undefined> => {
-      const free = groupCandidates(agent, "free")
-      const paid = groupCandidates(agent, "paid")
-      const freeOn = !groupDisabled(agent.free) && free.length > 0
-      const paidOn = !groupDisabled(agent.paid) && paid.length > 0
-      if (!freeOn && !paidOn) return
+      const tiers = resolveTiers(agent)
+      if (!tiers.length) return
 
-      const circuit = await readCircuit(agentName)
       const now = Date.now()
-      const cooldown = resolveCooldown(agent, options)
-      noteCooldown(agentName, cooldown)
-      const open = circuitOpen(circuit, now)
-      const halfOpen = circuitHalfOpen(circuit, now)
-      const useFree = freeOn && (!open || !paidOn)
-      const probing = useFree && halfOpen && paidOn
-      const list = useFree ? free : paid
-      const ordered = orderForRetry(list, failed)
-      if (probing) {
-        await writeCircuit(agentName, { openUntil: now + cooldown.seconds * 1000 })
+      const circuits = await readCircuits(agentName, tiers)
+      const failedTier = tiers.findIndex((tier) =>
+        tier.models.some((ref) => sameModel(ref, failed)),
+      )
+
+      let tierIndex: number
+      let exhausted: number[] = []
+      if (failedTier < 0) {
+        tierIndex = 0
+      } else if (
+        circuitOpen({ openUntil: circuits[failedTier] }, now) &&
+        tiers.length > 1
+      ) {
+        // Failed tier is still cooling: skip upward (wrapping past the top).
+        tierIndex = failedTier + 1 >= tiers.length ? 0 : failedTier + 1
+        exhausted = [failedTier]
+      } else {
+        tierIndex = failedTier
       }
+
+      const tier = tiers[tierIndex]
+      const probing =
+        tiers.length > 1 &&
+        circuitHalfOpen({ openUntil: circuits[tierIndex] }, now) &&
+        tierCooldown(tier) !== undefined
+      if (probing) await reserveTier(agentName, tier)
+      const ordered = orderForRetry(tierCandidates(tier), failed)
       return {
         agent: agentName,
-        group: useFree ? "free" : "paid",
+        tierIndex,
+        tierName: tier.name,
         candidates: ordered.candidates,
         cursor: ordered.cursor,
         current: failed,
         probing,
+        cycleStart: tierIndex,
+        cycle: 0,
+        exhausted,
       }
     }
 
@@ -470,7 +476,7 @@ export default Plugin.define({
         if (!plan) return
         plans.set(sessionID, plan)
         note(
-          `retry plan session=${sessionID} agent=${plan.agent} group=${plan.group} failed=${refKey(plan.current)} probing=${plan.probing}`,
+          `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing}`,
         )
       } else {
         // Agent switched mid-session: rebuild from the session's current agent.
@@ -490,7 +496,7 @@ export default Plugin.define({
           plan = rebuilt
           plans.set(sessionID, plan)
           note(
-            `retry plan session=${sessionID} agent=${plan.agent} group=${plan.group} failed=${refKey(plan.current)} probing=${plan.probing} reason=agent-change`,
+            `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing} reason=agent-change`,
           )
         }
       }
@@ -500,100 +506,122 @@ export default Plugin.define({
         plans.delete(sessionID)
         return
       }
-      if (groupDisabled(agent[plan.group])) {
+      const tiers = resolveTiers(agent)
+      if (tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
         return
       }
       if (!sameModel(plan.current, event.model)) return
 
       note(
-        `retry session=${sessionID} agent=${plan.agent} model=${refKey(plan.current)} group=${plan.group} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
+        `retry session=${sessionID} agent=${plan.agent} model=${refKey(plan.current)} tier=${plan.tierName} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
       )
 
-      const cooldown = resolveCooldown(agent, options)
-      noteCooldown(plan.agent, cooldown)
-      const now = Date.now()
-
-      if (plan.group === "free") {
-        const found = await pick(sessionID, plan.agent, plan.candidates, plan.cursor)
+      let tierIndex = plan.tierIndex
+      let candidates = plan.candidates
+      let cursor = plan.cursor
+      let cycle = plan.cycle
+      let exhausted = [...plan.exhausted]
+      while (true) {
+        const found = await pick(sessionID, plan.agent, candidates, cursor)
         if (found) {
-          plan.current = found.ref
-          plan.cursor = found.next
-          plans.set(sessionID, plan)
+          plans.set(sessionID, {
+            agent: plan.agent,
+            tierIndex,
+            tierName: tiers[tierIndex].name,
+            candidates,
+            cursor: found.next,
+            current: found.ref,
+            probing: tierIndex === plan.tierIndex && plan.probing,
+            cycleStart: plan.cycleStart,
+            cycle,
+            exhausted,
+          })
           event.decision = { retry: true, delay: 0 }
-          log(`free fallback agent=${plan.agent} model=${refKey(found.ref)}`)
+          log(`${tiers[tierIndex].name} fallback agent=${plan.agent} model=${refKey(found.ref)}`)
           return
         }
 
-        if (!groupDisabled(agent.paid)) {
-          const paid = groupCandidates(agent, "paid")
-          if (paid.length > 0) {
-            const picked = await pick(sessionID, plan.agent, paid, 0)
-            if (picked) {
-              await writeCircuit(plan.agent, { openUntil: now + cooldown.seconds * 1000 })
-              plans.set(sessionID, {
-                agent: plan.agent,
-                group: "paid",
-                candidates: paid,
-                cursor: picked.next,
-                current: picked.ref,
-                probing: false,
-              })
-              event.decision = { retry: true, delay: 0 }
-              log(
-                `free exhausted -> paid agent=${plan.agent} model=${refKey(picked.ref)} cooldown=${cooldown.seconds}s`,
-              )
-              return
-            }
-          }
+        if (!exhausted.includes(tierIndex)) exhausted.push(tierIndex)
+        await markExhausted(plan.agent, tiers[tierIndex])
+        const advance = advanceTier(tierIndex, tiers.length, plan.cycleStart, cycle, exhausted)
+        if (!advance) {
+          // Full cycle(s) with no success: break out, no further retries.
+          plans.set(sessionID, {
+            ...plan,
+            tierIndex,
+            tierName: tiers[tierIndex].name,
+            candidates,
+            cursor: candidates.length,
+            probing: false,
+            cycle,
+            exhausted,
+          })
+          log(`all tiers exhausted agent=${plan.agent}; giving up`)
+          return
         }
 
-        if (plan.probing) {
-          await writeCircuit(plan.agent, { openUntil: now + cooldown.seconds * 1000 })
-          plan.probing = false
-          plans.set(sessionID, plan)
-          log(`free probe failed agent=${plan.agent} cooldown=${cooldown.seconds}s`)
+        const from = tiers[tierIndex].name
+        tierIndex = advance.tierIndex
+        cycle = advance.cycle
+        exhausted = advance.exhausted
+        candidates = tierCandidates(tiers[tierIndex])
+        cursor = 0
+        plan = {
+          ...plan,
+          tierIndex,
+          tierName: tiers[tierIndex].name,
+          candidates,
+          cursor: 0,
+          probing: false,
+          cycle,
+          exhausted,
         }
-        return
+        log(`${from} exhausted -> ${tiers[tierIndex].name} agent=${plan.agent} cycle=${cycle}`)
       }
-
-      const found = await pick(sessionID, plan.agent, plan.candidates, plan.cursor)
-      if (!found) return
-      plan.current = found.ref
-      plan.cursor = found.next
-      plans.set(sessionID, plan)
-      event.decision = { retry: true, delay: 0 }
-      log(`paid fallback agent=${plan.agent} model=${refKey(found.ref)}`)
     }
 
+    // Any successful step ends the failure episode: traversal restarts
+    // from the tier that just succeeded.
     const closeProbe = async (sessionID: string) => {
       const plan = plans.get(sessionID)
-      if (!plan?.probing) return
+      if (!plan) return
       const agent = agentConfig(plan.agent)
-      if (!agent || groupDisabled(agent[plan.group])) {
+      const tiers = agent ? resolveTiers(agent) : []
+      if (!agent || tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
         return
       }
+      const wasProbing = plan.probing
+      plan.cycleStart = plan.tierIndex
+      plan.cycle = 0
+      plan.exhausted = []
       plan.probing = false
       plans.set(sessionID, plan)
-      await writeCircuit(plan.agent, { openUntil: 0 })
-      log(`free probe succeeded agent=${plan.agent}; circuit closed`)
+      if (wasProbing) {
+        await writeCircuit(plan.agent, plan.tierName, { openUntil: 0 })
+        log(`${plan.tierName} probe succeeded agent=${plan.agent}; circuit closed`)
+      }
     }
 
     const reopenProbe = async (sessionID: string) => {
       const plan = plans.get(sessionID)
       if (!plan?.probing) return
       const agent = agentConfig(plan.agent)
-      if (!agent || groupDisabled(agent[plan.group])) {
+      const tiers = agent ? resolveTiers(agent) : []
+      if (!agent || tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
         return
       }
-      const cooldown = resolveCooldown(agent, options)
-      noteCooldown(plan.agent, cooldown)
       plan.probing = false
       plans.set(sessionID, plan)
-      await writeCircuit(plan.agent, { openUntil: Date.now() + cooldown.seconds * 1000 })
-      log(`free probe failed agent=${plan.agent}; circuit reopened for ${cooldown.seconds}s`)
+      const seconds = tierCooldown(tiers[plan.tierIndex])
+      if (seconds !== undefined) {
+        await writeCircuit(plan.agent, plan.tierName, { openUntil: Date.now() + seconds * 1000 })
+        log(`${plan.tierName} probe failed agent=${plan.agent}; circuit reopened for ${seconds}s`)
+      } else {
+        log(`${plan.tierName} probe failed agent=${plan.agent}`)
+      }
     }
 
     const onEvent = async (event: any) => {

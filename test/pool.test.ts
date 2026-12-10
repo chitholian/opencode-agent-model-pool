@@ -1,19 +1,21 @@
 import { describe, expect, test } from "bun:test"
 import {
-  DEFAULT_COOLDOWN_SECONDS,
+  advanceTier,
   circuitHalfOpen,
   circuitOpen,
+  eligibleReturnTier,
   findNext,
-  groupDisabled,
   modelRef,
-  parseGroup,
+  parseModels,
   parseRef,
   refKey,
-  resolveCooldown,
+  resolveTiers,
   sameModel,
   shouldFallback,
   shuffle,
   testModel,
+  tierCandidates,
+  tierCooldown,
   type ModelInfo,
 } from "../pool"
 
@@ -55,27 +57,129 @@ describe("parseRef", () => {
   })
 })
 
-describe("parseGroup", () => {
-  test("accepts object and array shapes and removes duplicates", () => {
-    expect(parseGroup({ models: ["a/x", "a/x", "bad", "b/y"] })).toEqual([
+describe("parseModels", () => {
+  test("removes duplicates and malformed refs, keeps listed order", () => {
+    expect(parseModels(["a/x", "a/x", "bad", "b/y"])).toEqual([
       { providerID: "a", id: "x" },
       { providerID: "b", id: "y" },
     ])
-    expect(parseGroup(["a/x", "b/y"])).toHaveLength(2)
-    expect(parseGroup(undefined)).toEqual([])
+    expect(parseModels(undefined)).toEqual([])
   })
 
   test("keeps variants distinct", () => {
-    expect(parseGroup({ models: ["a/x#high", "a/x#low"] })).toHaveLength(2)
+    expect(parseModels(["a/x#high", "a/x#low"])).toHaveLength(2)
   })
 })
 
-describe("groupDisabled", () => {
-  test("defaults to false", () => {
-    expect(groupDisabled(undefined)).toBe(false)
-    expect(groupDisabled({ models: [] })).toBe(false)
-    expect(groupDisabled(["a/x"])).toBe(false)
-    expect(groupDisabled({ models: [], disabled: true })).toBe(true)
+describe("resolveTiers", () => {
+  test("names, defaults and filters tiers", () => {
+    const tiers = resolveTiers({
+      tiers: [
+        { models: ["a/x", "a/x", "bad"] },
+        { name: " paid ", pickupMethod: "first", cooldownSeconds: 300, models: ["b/y#high"] },
+        { name: "off", disabled: true, models: ["c/z"] },
+        { name: "empty", models: [] },
+        { name: "rand", pickup: "random", models: ["d/w"] },
+      ],
+    })
+    expect(tiers.map((tier) => tier.name)).toEqual(["tier1", "paid", "rand"])
+    expect(tiers.map((tier) => tier.pickup)).toEqual(["first", "first", "random"])
+    expect(tiers[1].cooldownSeconds).toBe(300)
+    expect(tiers[0].models).toEqual([{ providerID: "a", id: "x" }])
+    expect(tiers[1].models).toEqual([{ providerID: "b", id: "y", variant: "high" }])
+  })
+
+  test("unknown pickup falls back to first", () => {
+    const tiers = resolveTiers({ tiers: [{ pickup: "sideways", models: ["a/x"] }] })
+    expect(tiers[0].pickup).toBe("first")
+  })
+})
+
+describe("tierCandidates", () => {
+  const seeded = () => {
+    let seed = 7
+    return () => {
+      seed = (seed * 1664525 + 1013904223) % 4294967296
+      return seed / 4294967296
+    }
+  }
+
+  test("first preserves the listed order", () => {
+    const [tier] = resolveTiers({ tiers: [{ pickup: "first", models: ["a/x", "b/y"] }] })
+    expect(tierCandidates(tier).map((ref) => ref.id)).toEqual(["x", "y"])
+  })
+
+  test("random keeps every model", () => {
+    const [tier] = resolveTiers({ tiers: [{ pickup: "random", models: ["a/x", "b/y", "c/z"] }] })
+    const first = tierCandidates(tier, seeded())
+    const random = seeded()
+    expect(tierCandidates(tier, random)).toEqual(first)
+    expect(first.map((ref) => ref.id).sort()).toEqual(["x", "y", "z"])
+  })
+})
+
+describe("tierCooldown", () => {
+  const tier = (cooldownSeconds?: number) =>
+    resolveTiers({ tiers: [{ cooldownSeconds, models: ["a/x"] }] })[0]
+
+  test("only a positive cooldown counts", () => {
+    expect(tierCooldown(tier(300))).toBe(300)
+    expect(tierCooldown(tier(0))).toBeUndefined()
+    expect(tierCooldown(tier())).toBeUndefined()
+    expect(tierCooldown(tier(-1))).toBeUndefined()
+    expect(tierCooldown(undefined)).toBeUndefined()
+  })
+})
+
+describe("advanceTier", () => {
+  test("walks up, wraps at the top, and stops after a full cycle", () => {
+    // Start tier 0 of 3: 0 -> 1 -> 2 -> wrap 0 (cycle 1) -> 1 -> 2 -> stop.
+    expect(advanceTier(0, 3, 0, 0, [0])).toEqual({ tierIndex: 1, cycle: 0, exhausted: [0] })
+    expect(advanceTier(1, 3, 0, 0, [0, 1])?.tierIndex).toBe(2)
+    expect(advanceTier(2, 3, 0, 0, [0, 1, 2])).toEqual({ tierIndex: 0, cycle: 1, exhausted: [] })
+    expect(advanceTier(0, 3, 0, 1, [0])?.tierIndex).toBe(1)
+    expect(advanceTier(2, 3, 0, 1, [0, 1, 2])).toBeUndefined()
+  })
+
+  test("start in the middle wraps through the first tier before cycling", () => {
+    expect(advanceTier(2, 3, 1, 0, [1, 2])?.tierIndex).toBe(0)
+    expect(advanceTier(0, 3, 1, 0, [1, 2, 0])).toEqual({ tierIndex: 1, cycle: 1, exhausted: [] })
+  })
+
+  test("a single tier gets one wrap pass, then stops", () => {
+    expect(advanceTier(0, 1, 0, 0, [0])).toEqual({ tierIndex: 0, cycle: 1, exhausted: [] })
+    expect(advanceTier(0, 1, 0, 1, [0])).toBeUndefined()
+  })
+})
+
+describe("eligibleReturnTier", () => {
+  const tiers = resolveTiers({
+    tiers: [
+      { name: "free", cooldownSeconds: 300, models: ["a/x"] },
+      { name: "fast", models: ["b/y"] },
+      { name: "paid", cooldownSeconds: 60, models: ["c/z"] },
+    ],
+  })
+
+  test("returns to the lowest cooled-down tier below the current one", () => {
+    // free cooling until 2000, paid is current: fast has no cooldown, skip it.
+    expect(eligibleReturnTier(tiers, 2, [2000, 0, 0], 1000)).toBeUndefined()
+    expect(eligibleReturnTier(tiers, 2, [500, 0, 0], 1000)).toBe(0)
+    // From paid, a cooled tier1 (if configured) would win over tier0 only if tier0 still cools.
+    const withFast = resolveTiers({
+      tiers: [
+        { name: "free", cooldownSeconds: 300, models: ["a/x"] },
+        { name: "fast", cooldownSeconds: 60, models: ["b/y"] },
+        { name: "paid", models: ["c/z"] },
+      ],
+    })
+    expect(eligibleReturnTier(withFast, 2, [2000, 500, 0], 1000)).toBe(1)
+    expect(eligibleReturnTier(withFast, 2, [500, 500, 0], 1000)).toBe(0)
+  })
+
+  test("never returns to the current tier or above, and needs cooldown > 0", () => {
+    expect(eligibleReturnTier(tiers, 0, [0, 0, 0], 1000)).toBeUndefined()
+    expect(eligibleReturnTier(tiers, 1, [0, 0, 0], 1000)).toBe(0)
   })
 })
 
@@ -93,47 +197,6 @@ describe("shuffle", () => {
     expect(first).toEqual(second)
     expect([...first].sort()).toEqual([...values].sort())
     expect(values).toEqual([1, 2, 3, 4, 5])
-  })
-})
-
-describe("resolveCooldown", () => {
-  test("agent overrides global", () => {
-    expect(resolveCooldown({ probeCooldownSeconds: 900 }, { probeCooldownSeconds: 300 })).toEqual({
-      seconds: 900,
-      invalid: [],
-    })
-  })
-
-  test("falls back to global and then the default", () => {
-    expect(resolveCooldown({}, { probeCooldownSeconds: 600 })).toEqual({
-      seconds: 600,
-      invalid: [],
-    })
-    expect(resolveCooldown({}, {})).toEqual({
-      seconds: DEFAULT_COOLDOWN_SECONDS,
-      invalid: [],
-    })
-  })
-
-  test("reports an invalid agent value and uses the global", () => {
-    expect(resolveCooldown({ probeCooldownSeconds: -1 }, { probeCooldownSeconds: 600 })).toEqual({
-      seconds: 600,
-      invalid: ["agent"],
-    })
-  })
-
-  test("reports an invalid global value and uses the default", () => {
-    expect(resolveCooldown({}, { probeCooldownSeconds: Number.NaN })).toEqual({
-      seconds: DEFAULT_COOLDOWN_SECONDS,
-      invalid: ["global"],
-    })
-  })
-
-  test("accepts zero", () => {
-    expect(resolveCooldown({ probeCooldownSeconds: 0 }, {})).toEqual({
-      seconds: 0,
-      invalid: [],
-    })
   })
 })
 
