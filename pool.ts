@@ -105,7 +105,7 @@ export const resolveTiers = (agent: AgentConfig | undefined): ResolvedTier[] =>
       const pickup = tier.pickup ?? tier.pickupMethod
       return {
         name: tier.name?.trim() || `tier${index + 1}`,
-        pickup: pickup === "random" ? ("random" as const) : ("first" as const),
+        pickup: pickup === "first" ? ("first" as const) : ("random" as const),
         cooldownSeconds: tier.cooldownSeconds,
         disabled: tier.disabled === true,
         models: parseModels(tier.models),

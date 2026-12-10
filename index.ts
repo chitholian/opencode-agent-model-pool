@@ -86,7 +86,7 @@ export default Plugin.define({
       for (const [index, tier] of (agent.tiers ?? []).entries()) {
         const pickup = tier.pickup ?? tier.pickupMethod
         if (pickup !== undefined && pickup !== "random" && pickup !== "first") {
-          warn(`invalid pickup "${pickup}" for ${agentName} tier ${index}; using first`)
+          warn(`invalid pickup "${pickup}" for ${agentName} tier ${index}; using random`)
         }
         if (tier.cooldownSeconds !== undefined && validCooldown(tier.cooldownSeconds) === undefined) {
           warn(`invalid cooldownSeconds for ${agentName} tier ${index}; ignoring it`)

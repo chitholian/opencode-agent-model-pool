@@ -83,15 +83,15 @@ describe("resolveTiers", () => {
       ],
     })
     expect(tiers.map((tier) => tier.name)).toEqual(["tier1", "paid", "rand"])
-    expect(tiers.map((tier) => tier.pickup)).toEqual(["first", "first", "random"])
+    expect(tiers.map((tier) => tier.pickup)).toEqual(["random", "first", "random"])
     expect(tiers[1].cooldownSeconds).toBe(300)
     expect(tiers[0].models).toEqual([{ providerID: "a", id: "x" }])
     expect(tiers[1].models).toEqual([{ providerID: "b", id: "y", variant: "high" }])
   })
 
-  test("unknown pickup falls back to first", () => {
+  test("unknown or missing pickup falls back to random", () => {
     const tiers = resolveTiers({ tiers: [{ pickup: "sideways", models: ["a/x"] }] })
-    expect(tiers[0].pickup).toBe("first")
+    expect(tiers[0].pickup).toBe("random")
   })
 })
 
