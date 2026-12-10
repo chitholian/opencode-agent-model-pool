@@ -5,6 +5,7 @@ import {
   circuitOpen,
   eligibleReturnTier,
   findNext,
+  findTier,
   modelRef,
   parseModels,
   parseRef,
@@ -390,11 +391,31 @@ describe("shouldFallback", () => {
     expect(shouldFallback(undefined)).toBe(true)
   })
 
-  test("rejects request-shape and abort failures", () => {
-    expect(shouldFallback({ status: 400 })).toBe(false)
-    expect(shouldFallback({ type: "provider.invalid-request" })).toBe(false)
+  test("rejects context and abort failures regardless of status", () => {
+    expect(shouldFallback({ status: 400, type: "context.overflow" })).toBe(false)
     expect(shouldFallback({ type: "context.overflow" })).toBe(false)
     expect(shouldFallback({ type: "aborted" })).toBe(false)
+    expect(shouldFallback({ type: "cancelled" })).toBe(false)
+  })
+
+  test("falls back on invalid requests: providers reject model-specifically", () => {
+    expect(shouldFallback({ status: 400 })).toBe(true)
+    expect(shouldFallback({ type: "provider.invalid-request", status: 400 })).toBe(true)
+  })
+})
+
+describe("findTier", () => {
+  const tiers = resolveTiers({
+    tiers: [
+      { name: "free", models: ["a/x", "b/y"] },
+      { name: "paid", models: ["c/z"] },
+    ],
+  })
+
+  test("finds the tier containing a model, variant-tolerantly", () => {
+    expect(findTier(tiers, { providerID: "b", id: "y" })).toBe(0)
+    expect(findTier(tiers, { providerID: "c", id: "z", variant: "high" })).toBe(1)
+    expect(findTier(tiers, { providerID: "a", id: "unknown" })).toBe(-1)
   })
 })
 

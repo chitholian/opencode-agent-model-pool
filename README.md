@@ -196,11 +196,18 @@ tiers are open.
 
 ### Which errors trigger fallback
 
-Fallback happens for HTTP `401, 402, 403, 404, 408, 409, 425, 429` and `5xx`,
-and for errors with no status. It does **not** happen for invalid-request,
-context-overflow, abort, or cancel errors, nor for other statuses — those
-surface natively. (A free-tier `429 provider.free-limit` therefore advances
-to the next model, exactly like any other `429`.)
+Fallback happens for HTTP `400, 401, 402, 403, 404, 408, 409, 425, 429` and
+`5xx`, and for errors with no status. Invalid requests fall back too:
+providers reject requests model-specifically (unsupported params or features
+per route), so the next model may accept the same request. It does **not**
+happen for context-overflow, abort, or cancel errors, nor for other statuses
+— those surface natively. (A free-tier `429 provider.free-limit` therefore
+advances to the next model, exactly like any other `429`.)
+
+Selecting a model manually mid-session (model picker or API) re-anchors the
+plan: the selected model becomes current in its tier (tier 0 when it belongs
+to no tier) with a fresh failure cycle, in both child and primary sessions.
+The plugin's own switches are ignored by this rule.
 
 ### Validation
 

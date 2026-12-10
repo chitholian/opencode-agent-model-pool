@@ -8,6 +8,7 @@ import {
   circuitOpen,
   eligibleReturnTier,
   findNext,
+  findTier,
   modelRef,
   orderForRetry,
   refKey,
@@ -61,6 +62,9 @@ export default Plugin.define({
   async setup(ctx) {
     const plans = new Map<string, Plan>()
     const building = new Map<string, Promise<Plan | undefined>>()
+    // Plugin-initiated switches, so session.model.selected can tell them
+    // apart from manual (user/API) selections.
+    const expected = new Set<string>()
     const logged = new Set<string>()
     const controller = new AbortController()
 
@@ -196,6 +200,8 @@ export default Plugin.define({
         const found = findNext(candidates, at, models)
         for (const skipped of found.skipped) warnSkip(agentName, skipped.ref, skipped.reason)
         if (!found.ref) return
+        const key = `${sessionID}|${refKey(found.ref)}`
+        expected.add(key)
         try {
           await ctx.session.switchModel({ sessionID, model: modelRef(found.ref) })
           return { ref: found.ref, next: found.next }
@@ -206,6 +212,8 @@ export default Plugin.define({
             `switch failed: ${error instanceof Error ? error.message : String(error)}`,
           )
           at = found.next
+        } finally {
+          setTimeout(() => expected.delete(key), 2000)
         }
       }
       return
@@ -628,6 +636,41 @@ export default Plugin.define({
       }
     }
 
+    // Manual model selection re-anchors the plan: the picked model becomes
+    // current in its tier (tier 0 when it belongs to no tier), with a fresh
+    // failure cycle. The plugin's own switches are marked in pick() and
+    // ignored here.
+    const onModelSelected = async (data: any) => {
+      const sessionID = data?.sessionID ? String(data.sessionID) : ""
+      const ref = data?.model as Ref | undefined
+      if (!sessionID || !ref?.providerID || !ref?.id) return
+      if (expected.delete(`${sessionID}|${refKey(ref)}`)) return
+      const plan = plans.get(sessionID)
+      if (!plan || sameModel(plan.current, ref)) return
+      const agent = agentConfig(plan.agent)
+      if (!agent) return
+      const tiers = resolveTiers(agent, options.tiers)
+      if (!tiers.length) return
+      const at = findTier(tiers, ref)
+      const tierIndex = at < 0 ? 0 : at
+      const ordered = orderForRetry(tierCandidates(tiers[tierIndex]), ref)
+      plans.set(sessionID, {
+        agent: plan.agent,
+        tierIndex,
+        tierName: tiers[tierIndex].name,
+        candidates: ordered.candidates,
+        cursor: ordered.cursor,
+        current: ref,
+        probing: false,
+        cycleStart: tierIndex,
+        cycle: 0,
+        exhausted: [],
+      })
+      note(
+        `manual model selected session=${sessionID} agent=${plan.agent} tier=${tiers[tierIndex].name} model=${refKey(ref)}`,
+      )
+    }
+
     const onEvent = async (event: any) => {
       const data = event?.data
       if (!data) return
@@ -647,6 +690,10 @@ export default Plugin.define({
       }
       if (event.type === "session.execution.failed" || event.type === "session.execution.interrupted") {
         await reopenProbe(sessionID)
+        return
+      }
+      if (event.type === "session.model.selected") {
+        await onModelSelected(data)
         return
       }
       if (event.type === "session.deleted") plans.delete(sessionID)
@@ -674,6 +721,7 @@ export default Plugin.define({
           types: [
             "session.created",
             "session.deleted",
+            "session.model.selected",
             "session.step.ended",
             "session.execution.succeeded",
             "session.execution.failed",

@@ -238,6 +238,9 @@ export const sameModel = (a: Ref, b: Ref) =>
   a.id === b.id &&
   (a.variant === b.variant || !a.variant || !b.variant)
 
+export const findTier = (tiers: readonly ResolvedTier[], ref: Ref): number =>
+  tiers.findIndex((tier) => tier.models.some((candidate) => sameModel(candidate, ref)))
+
 export const orderForRetry = (
   candidates: readonly Ref[],
   failed: Ref,
@@ -254,13 +257,17 @@ export const shouldFallback = (
   error: { type?: string; status?: number } | undefined,
 ): boolean => {
   const type = String(error?.type ?? "").toLowerCase()
-  if (["invalid-request", "context", "abort", "cancel"].some((part) => type.includes(part))) {
+  // Context overflow and aborts are model-independent (every model fails the
+  // same way, or the user cancelled), so they never fall back. Invalid
+  // requests do: providers reject requests model-specifically (unsupported
+  // params/features per route), and the next model may accept the same one.
+  if (["context", "abort", "cancel"].some((part) => type.includes(part))) {
     return false
   }
 
   const status = error?.status
   if (status !== undefined) {
-    if ([401, 402, 403, 404, 408, 409, 425, 429].includes(status)) return true
+    if ([400, 401, 402, 403, 404, 408, 409, 425, 429].includes(status)) return true
     if (status >= 500 && status <= 599) return true
     return false
   }
