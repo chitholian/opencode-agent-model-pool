@@ -57,7 +57,7 @@ const writeLog = (level: "INFO" | "WARN", parts: unknown[]) => {
 }
 
 export default Plugin.define({
-  id: "local.agent-model-pool",
+  id: "agent-model-pool",
   async setup(ctx) {
     const plans = new Map<string, Plan>()
     const building = new Map<string, Promise<Plan | undefined>>()

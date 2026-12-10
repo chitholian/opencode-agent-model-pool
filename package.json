@@ -1,0 +1,46 @@
+{
+  "name": "opencode-agent-model-pool",
+  "version": "0.1.0",
+  "description": "OpenCode V2 plugin: ordered model tiers per agent with random or ordered pickup, sticky fallback, circular wrap-around, and cooldown probe-back to cheaper tiers.",
+  "type": "module",
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./schema/config.json": "./schema/config.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.ts",
+    "pool.ts",
+    "schema"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "model-router",
+    "fallback",
+    "tiers"
+  ],
+  "license": "MIT",
+  "author": {
+    "name": "Atikur Rahman Chitholian",
+    "email": "chitholian@gmail.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chitholian/opencode-agent-model-pool.git"
+  },
+  "bugs": {
+    "url": "https://github.com/chitholian/opencode-agent-model-pool/issues"
+  },
+  "homepage": "https://github.com/chitholian/opencode-agent-model-pool#readme",
+  "peerDependencies": {
+    "@opencode/plugin": "^2.0.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "^2.0.0"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}
