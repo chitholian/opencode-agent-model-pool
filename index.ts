@@ -84,11 +84,15 @@ export default Plugin.define({
 
     for (const [agentName, agent] of Object.entries(options.agents ?? {})) {
       for (const [index, tier] of (agent.tiers ?? []).entries()) {
-        const pickup = tier.pickup ?? tier.pickupMethod
-        if (pickup !== undefined && pickup !== "random" && pickup !== "first") {
-          warn(`invalid pickup "${pickup}" for ${agentName} tier ${index}; using random`)
+        const name = tier.name?.trim() || `tier${index + 1}`
+        const base = options.tiers?.[name]
+        const startFrom = tier.startFrom !== undefined ? tier.startFrom : base?.startFrom
+        if (startFrom !== undefined && startFrom !== "random" && startFrom !== "first") {
+          warn(`invalid startFrom "${startFrom}" for ${agentName} tier ${index}; using random`)
         }
-        if (tier.cooldownSeconds !== undefined && validCooldown(tier.cooldownSeconds) === undefined) {
+        const cooldownSeconds =
+          tier.cooldownSeconds !== undefined ? tier.cooldownSeconds : base?.cooldownSeconds
+        if (cooldownSeconds !== undefined && validCooldown(cooldownSeconds) === undefined) {
           warn(`invalid cooldownSeconds for ${agentName} tier ${index}; ignoring it`)
         }
       }
@@ -156,7 +160,7 @@ export default Plugin.define({
         }
         return models
       } catch (error) {
-        warn("model list unavailable; pickup validation skipped:", error)
+        warn("model list unavailable; candidate validation skipped:", error)
         return
       }
     }
@@ -223,7 +227,7 @@ export default Plugin.define({
       fresh: boolean,
     ): Promise<Plan | undefined> => {
       const sessionID = session.id
-      const tiers = resolveTiers(agent)
+      const tiers = resolveTiers(agent, options.tiers)
       if (!tiers.length) return
 
       const now = Date.now()
@@ -370,7 +374,7 @@ export default Plugin.define({
 
       const plan = await ensurePlan(session)
       if (!plan) return
-      const tiers = resolveTiers(agent)
+      const tiers = resolveTiers(agent, options.tiers)
       const currentTier = tiers[plan.tierIndex]
       if (!currentTier || currentTier.name !== plan.tierName) {
         plans.delete(sessionID)
@@ -413,7 +417,7 @@ export default Plugin.define({
       agent: AgentConfig,
       failed: Ref,
     ): Promise<Plan | undefined> => {
-      const tiers = resolveTiers(agent)
+      const tiers = resolveTiers(agent, options.tiers)
       if (!tiers.length) return
 
       const now = Date.now()
@@ -506,7 +510,7 @@ export default Plugin.define({
         plans.delete(sessionID)
         return
       }
-      const tiers = resolveTiers(agent)
+      const tiers = resolveTiers(agent, options.tiers)
       if (tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
         return
@@ -587,7 +591,7 @@ export default Plugin.define({
       const plan = plans.get(sessionID)
       if (!plan) return
       const agent = agentConfig(plan.agent)
-      const tiers = agent ? resolveTiers(agent) : []
+      const tiers = agent ? resolveTiers(agent, options.tiers) : []
       if (!agent || tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
         return
@@ -608,7 +612,7 @@ export default Plugin.define({
       const plan = plans.get(sessionID)
       if (!plan?.probing) return
       const agent = agentConfig(plan.agent)
-      const tiers = agent ? resolveTiers(agent) : []
+      const tiers = agent ? resolveTiers(agent, options.tiers) : []
       if (!agent || tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
         return

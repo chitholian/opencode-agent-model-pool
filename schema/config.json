@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-model-pool.config.json",
+  "title": "OpenCode agent-model-pool plugin config",
+  "description": "Ordered named model tiers per agent, with reusable top-level tiers keyed by name that agent tiers inherit from.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "tiers": {
+      "type": "object",
+      "description": "Reusable tiers keyed by name. An agent tier with a matching name inherits this tier's values unless it overrides them.",
+      "additionalProperties": { "$ref": "#/$defs/tier" }
+    },
+    "agents": {
+      "type": "object",
+      "description": "Per-agent tier ladders, ordered low to high.",
+      "additionalProperties": { "$ref": "#/$defs/agent" }
+    }
+  },
+  "$defs": {
+    "modelReferences": {
+      "type": "array",
+      "description": "Model references as provider/model, optionally with a #variant suffix (model ids may contain slashes).",
+      "items": {
+        "type": "string",
+        "pattern": "^[^/#\\s]+/[^#\\s]+(#\\S+)?$"
+      }
+    },
+    "tier": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Tier name. At the top level a tier is keyed by name; an agent tier inherits the top-level tier with the same name."
+        },
+        "startFrom": {
+          "type": "string",
+          "enum": ["random", "first"],
+          "default": "random",
+          "description": "How the first model of the tier is picked when a session enters it: random (default, also for missing/invalid values) or first (listed order). Fallback within a tier follows that order from the pickup point."
+        },
+        "cooldownSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "When greater than 0, a session running on a higher tier may return down to this tier once the cooldown since this tier was exhausted has expired. Absent or 0 means never probe back; the tier is only revisited on wrap-around after a full cycle."
+        },
+        "disabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Disabled tiers are skipped entirely (not validated, never picked)."
+        },
+        "models": { "$ref": "#/$defs/modelReferences" }
+      }
+    },
+    "agentTier": {
+      "type": "object",
+      "description": "A tier in an agent's ladder. Same fields as a top-level tier, plus addModels/skipModels. (Defined standalone rather than composed, so additionalProperties checks stay predictable.)",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Tier name; inherits the top-level tier with the same name."
+        },
+        "startFrom": {
+          "type": "string",
+          "enum": ["random", "first"],
+          "default": "random",
+          "description": "How the first model of the tier is picked when a session enters it: random (default, also for missing/invalid values) or first (listed order). Fallback within a tier follows that order from the pickup point."
+        },
+        "cooldownSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "When greater than 0, a session running on a higher tier may return down to this tier once the cooldown since this tier was exhausted has expired. Absent or 0 means never probe back; the tier is only revisited on wrap-around after a full cycle."
+        },
+        "disabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Disabled tiers are skipped entirely (not validated, never picked)."
+        },
+        "models": { "$ref": "#/$defs/modelReferences" },
+        "addModels": {
+          "$ref": "#/$defs/modelReferences",
+          "description": "Appended (deduped, listed order) to the resolved model list, after skipModels removal. Applies to the inherited list or to this tier's own models."
+        },
+        "skipModels": {
+          "$ref": "#/$defs/modelReferences",
+          "description": "Removed from the resolved model list before addModels is applied."
+        }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "A disabled agent is ignored by the plugin entirely."
+        },
+        "tiers": {
+          "type": "array",
+          "description": "Tier ladder, low to high. Each tier inherits the top-level tier with the same name: agent values win when defined, except models where a non-empty agent list wins and empty/undefined inherits.",
+          "items": { "$ref": "#/$defs/agentTier" }
+        }
+      }
+    }
+  }
+}

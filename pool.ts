@@ -8,20 +8,22 @@ export type ModelInfo = {
   variants?: readonly { id: string }[]
 }
 
-export type PickupMethod = "random" | "first"
+export type StartFrom = "random" | "first"
 
 export type TierConfig = {
   name?: string
-  pickup?: PickupMethod | string
-  pickupMethod?: PickupMethod | string
+  startFrom?: StartFrom | string
   cooldownSeconds?: number
   disabled?: boolean
   models?: readonly string[]
+  // Agent tiers only: adjust the inherited model list.
+  addModels?: readonly string[]
+  skipModels?: readonly string[]
 }
 
 export type ResolvedTier = {
   name: string
-  pickup: PickupMethod
+  startFrom: StartFrom
   cooldownSeconds?: number
   disabled: boolean
   models: Ref[]
@@ -33,6 +35,8 @@ export type AgentConfig = {
 }
 
 export type PluginOptions = {
+  // Re-usable tiers keyed by name; an agent tier matching a key inherits it.
+  tiers?: Record<string, TierConfig>
   agents?: Record<string, AgentConfig>
 }
 
@@ -99,16 +103,38 @@ export const validCooldown = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
 
 // Only enabled, non-empty tiers participate, in listed order (low -> high).
-export const resolveTiers = (agent: AgentConfig | undefined): ResolvedTier[] =>
+// An agent tier inherits the top-level tier with the same name: agent props
+// win when defined, except models — a non-empty agent models list wins,
+// empty/undefined inherits. skipModels then removes, addModels appends.
+export const resolveTiers = (
+  agent: AgentConfig | undefined,
+  topTiers?: Record<string, TierConfig>,
+): ResolvedTier[] =>
   (agent?.tiers ?? [])
     .map((tier, index) => {
-      const pickup = tier.pickup ?? tier.pickupMethod
+      const name = tier.name?.trim() || `tier${index + 1}`
+      const base = topTiers?.[name]
+      const startFrom = tier.startFrom !== undefined ? tier.startFrom : base?.startFrom
+
+      const ownModels = parseModels(tier.models)
+      const models = ownModels.length > 0 ? ownModels : parseModels(base?.models)
+      const skip = new Set(parseModels(tier.skipModels).map(refKey))
+      const merged = models.filter((ref) => !skip.has(refKey(ref)))
+      const seen = new Set(merged.map(refKey))
+      for (const ref of parseModels(tier.addModels)) {
+        const key = refKey(ref)
+        if (seen.has(key)) continue
+        seen.add(key)
+        merged.push(ref)
+      }
+
       return {
-        name: tier.name?.trim() || `tier${index + 1}`,
-        pickup: pickup === "first" ? ("first" as const) : ("random" as const),
-        cooldownSeconds: tier.cooldownSeconds,
-        disabled: tier.disabled === true,
-        models: parseModels(tier.models),
+        name,
+        startFrom: startFrom === "first" ? ("first" as const) : ("random" as const),
+        cooldownSeconds:
+          tier.cooldownSeconds !== undefined ? tier.cooldownSeconds : base?.cooldownSeconds,
+        disabled: (tier.disabled !== undefined ? tier.disabled : base?.disabled) === true,
+        models: merged,
       }
     })
     .filter((tier) => !tier.disabled && tier.models.length > 0)
@@ -116,7 +142,7 @@ export const resolveTiers = (agent: AgentConfig | undefined): ResolvedTier[] =>
 export const tierCandidates = (
   tier: ResolvedTier,
   random: () => number = Math.random,
-): Ref[] => (tier.pickup === "random" ? shuffle(tier.models, random) : [...tier.models])
+): Ref[] => (tier.startFrom === "random" ? shuffle(tier.models, random) : [...tier.models])
 
 // A cooldown only counts above zero; absent/0/invalid means "never probe back".
 export const tierCooldown = (tier: ResolvedTier | undefined): number | undefined => {

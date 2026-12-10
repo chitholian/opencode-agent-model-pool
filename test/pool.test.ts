@@ -76,23 +76,90 @@ describe("resolveTiers", () => {
     const tiers = resolveTiers({
       tiers: [
         { models: ["a/x", "a/x", "bad"] },
-        { name: " paid ", pickupMethod: "first", cooldownSeconds: 300, models: ["b/y#high"] },
+        { name: " paid ", startFrom: "first", cooldownSeconds: 300, models: ["b/y#high"] },
         { name: "off", disabled: true, models: ["c/z"] },
         { name: "empty", models: [] },
-        { name: "rand", pickup: "random", models: ["d/w"] },
+        { name: "rand", startFrom: "random", models: ["d/w"] },
       ],
     })
     expect(tiers.map((tier) => tier.name)).toEqual(["tier1", "paid", "rand"])
-    expect(tiers.map((tier) => tier.pickup)).toEqual(["random", "first", "random"])
+    expect(tiers.map((tier) => tier.startFrom)).toEqual(["random", "first", "random"])
     expect(tiers[1].cooldownSeconds).toBe(300)
     expect(tiers[0].models).toEqual([{ providerID: "a", id: "x" }])
     expect(tiers[1].models).toEqual([{ providerID: "b", id: "y", variant: "high" }])
   })
 
-  test("unknown or missing pickup falls back to random", () => {
-    const tiers = resolveTiers({ tiers: [{ pickup: "sideways", models: ["a/x"] }] })
-    expect(tiers[0].pickup).toBe("random")
+  test("unknown or missing startFrom falls back to random", () => {
+    const tiers = resolveTiers({ tiers: [{ startFrom: "sideways", models: ["a/x"] }] })
+    expect(tiers[0].startFrom).toBe("random")
   })
+
+  test("inherits a top-level tier by name", () => {
+    const tiers = resolveTiers(
+      { tiers: [{ name: "free" }, { name: "paid", models: [] }] },
+      {
+        free: { startFrom: "first", cooldownSeconds: 120, models: ["a/x", "b/y"] },
+        paid: { startFrom: "first", models: ["c/z"] },
+      },
+    )
+    expect(tiers.map((tier) => tier.name)).toEqual(["free", "paid"])
+    expect(tiers[0].startFrom).toBe("first")
+    expect(tiers[0].cooldownSeconds).toBe(120)
+    expect(tiers[0].models.map((ref) => ref.id)).toEqual(["x", "y"])
+    expect(tiers[1].models.map((ref) => ref.id)).toEqual(["z"])
+  })
+
+  test("agent tier props override the top-level tier", () => {
+    const tiers = resolveTiers(
+      {
+        tiers: [
+          { name: "free", startFrom: "first", cooldownSeconds: 0, models: ["a/own"] },
+          { name: "off", disabled: false },
+          { name: "gone", disabled: true },
+        ],
+      },
+      {
+        free: { startFrom: "random", cooldownSeconds: 300, models: ["a/top"] },
+        off: { disabled: true, models: ["b/y"] },
+        gone: { models: ["c/z"] },
+      },
+    )
+    expect(tiers.map((tier) => tier.name)).toEqual(["free", "off"])
+    expect(tiers[0].startFrom).toBe("first")
+    expect(tiers[0].cooldownSeconds).toBe(0)
+    expect(tiers[0].models.map((ref) => ref.id)).toEqual(["own"])
+    expect(tiers[1].models.map((ref) => ref.id)).toEqual(["y"])
+  })
+
+  test("skipModels removes and addModels appends to the inherited list", () => {
+    const tiers = resolveTiers(
+      {
+        tiers: [
+          {
+            name: "free",
+            skipModels: ["b/y"],
+            addModels: ["d/w", "a/x"],
+          },
+        ],
+      },
+      { free: { models: ["a/x", "b/y", "c/z"] } },
+    )
+    expect(tiers[0].models.map((ref) => ref.id)).toEqual(["x", "z", "w"])
+  })
+
+  test("addModels can build a tier with no top-level match", () => {
+    const tiers = resolveTiers({ tiers: [{ name: "solo", addModels: ["a/x"] }] })
+    expect(tiers.map((tier) => tier.name)).toEqual(["solo"])
+    expect(tiers[0].models.map((ref) => ref.id)).toEqual(["x"])
+  })
+
+  test("skip and add also apply to a tier's own models", () => {
+    const tiers = resolveTiers({
+      tiers: [{ name: "own", models: ["a/x", "b/y"], skipModels: ["a/x"], addModels: ["c/z"] }],
+    })
+    expect(tiers[0].models.map((ref) => ref.id)).toEqual(["y", "z"])
+  })
+
 })
 
 describe("tierCandidates", () => {
@@ -105,12 +172,12 @@ describe("tierCandidates", () => {
   }
 
   test("first preserves the listed order", () => {
-    const [tier] = resolveTiers({ tiers: [{ pickup: "first", models: ["a/x", "b/y"] }] })
+    const [tier] = resolveTiers({ tiers: [{ startFrom: "first", models: ["a/x", "b/y"] }] })
     expect(tierCandidates(tier).map((ref) => ref.id)).toEqual(["x", "y"])
   })
 
   test("random keeps every model", () => {
-    const [tier] = resolveTiers({ tiers: [{ pickup: "random", models: ["a/x", "b/y", "c/z"] }] })
+    const [tier] = resolveTiers({ tiers: [{ startFrom: "random", models: ["a/x", "b/y", "c/z"] }] })
     const first = tierCandidates(tier, seeded())
     const random = seeded()
     expect(tierCandidates(tier, random)).toEqual(first)
