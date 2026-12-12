@@ -253,25 +253,99 @@ export const orderForRetry = (
   }
 }
 
-export const shouldFallback = (
-  error: { type?: string; status?: number } | undefined,
-): boolean => {
-  const type = String(error?.type ?? "").toLowerCase()
-  // Context overflow and aborts are model-independent (every model fails the
-  // same way, or the user cancelled), so they never fall back. Invalid
-  // requests do: providers reject requests model-specifically (unsupported
-  // params/features per route), and the next model may accept the same one.
-  if (["context", "abort", "cancel"].some((part) => type.includes(part))) {
-    return false
-  }
+export type FallbackError = {
+  type?: string
+  status?: number
+  message?: string
+  name?: string
+  code?: string
+  response?: unknown
+}
 
-  const status = error?.status
-  if (status !== undefined) {
-    if ([400, 401, 402, 403, 404, 408, 409, 425, 429].includes(status)) return true
-    if (status >= 500 && status <= 599) return true
-    return false
+// User interrupt, matched on type/name/code and on the message ("Step
+// interrupted" is the real shape). Checked before everything else: the user
+// stopped this step, so no model switch may follow from it.
+export const isUserInterrupt = (error: unknown): boolean => {
+  if (!error) return false
+  const e = (typeof error === "string" ? { message: error } : error) as FallbackError
+  const typeName = `${e.type ?? ""} ${e.name ?? ""} ${e.code ?? ""}`.toLowerCase()
+  if (typeName.includes("abort") || typeName.includes("cancel") || typeName.includes("interrupt")) {
+    return true
   }
+  const message = String(e.message ?? "").toLowerCase()
+  return message.includes("abort") || message.includes("cancel") || message.includes("step interrupted")
+}
+
+export const shouldFallback = (error: FallbackError | string | undefined): boolean => {
+  if (isUserInterrupt(error)) return false
+  // Context overflow is model-independent (every model fails the same way);
+  // core already excludes it before the retry hook, kept here as a guard.
+  const type = typeof error === "string" ? "" : String(error?.type ?? "").toLowerCase()
+  if (type.includes("context")) return false
+  // Any other error switches, whatever its status: providers also report
+  // failures over HTTP 200 SSE error bodies, and reject requests
+  // model-specifically (422, no-route, output-limit…). The tier/cycle
+  // ladder (advanceTier) bounds the total switches per failure episode.
   return true
+}
+
+const asRecord = (v: unknown): Record<string, unknown> | undefined =>
+  typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined
+
+export const stepOutputTokens = (step: unknown): number | undefined => {
+  const s = asRecord(step)
+  if (!s) return
+  for (const src of [s, asRecord(s.message)]) {
+    if (!src) continue
+    const tokens = asRecord(src.tokens)
+    for (const v of [tokens?.output, tokens?.outputTokens, src.outputTokens]) {
+      if (typeof v === "number" && Number.isFinite(v)) return v
+    }
+  }
+  return
+}
+
+const stepParts = (step: unknown): unknown[] => {
+  const s = asRecord(step)
+  if (!s) return []
+  for (const src of [s, asRecord(s.message)]) {
+    if (!src) continue
+    for (const key of ["parts", "content"]) {
+      const v = src[key]
+      if (Array.isArray(v)) return v
+      if (typeof v === "string" && v.trim()) return [v]
+    }
+    if (typeof src.text === "string" && src.text.trim()) return [src.text]
+  }
+  return []
+}
+
+const partHasRealOutput = (part: unknown): boolean => {
+  if (typeof part === "string") return part.trim().length > 0
+  const p = asRecord(part)
+  if (!p) return false
+  const type = String(p.type ?? "").toLowerCase()
+  // Reasoning/thinking text is not output (the 32k-reasoning, 0-output case).
+  if (type.includes("reason") || type.includes("think")) return false
+  if (type.includes("tool")) return true
+  if (typeof p.text === "string" && p.text.trim()) return true
+  return typeof p.content === "string" && p.content.trim().length > 0
+}
+
+// A step that ended length/stop with no text/tool output produced nothing:
+// treat it as a failure episode instead of a success. finish "tool-calls"
+// never counts (legitimately empty-text steps carry tool parts instead).
+export const isZeroOutputStep = (step: unknown): boolean => {
+  const s = asRecord(step)
+  if (!s || isUserInterrupt(s.error)) return false
+  const m = asRecord(s.message)
+  const finish = String(s.finish ?? s.rawFinish ?? m?.finish ?? m?.rawFinish ?? "").toLowerCase()
+  if (finish !== "length" && finish !== "stop") return false
+  if (stepParts(s).some(partHasRealOutput)) return false
+  const output = stepOutputTokens(s)
+  // Length + no text/tool part is the proven truncated-empty shape even when
+  // token counts are unavailable; a bare stop needs proven 0 output tokens.
+  return finish === "length" ? output === undefined || output === 0 : output === 0
 }
 
 export const modelRef = (ref: Ref) =>

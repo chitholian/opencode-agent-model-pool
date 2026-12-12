@@ -6,6 +6,8 @@ import {
   eligibleReturnTier,
   findNext,
   findTier,
+  isUserInterrupt,
+  isZeroOutputStep,
   modelRef,
   parseModels,
   parseRef,
@@ -391,6 +393,28 @@ describe("shouldFallback", () => {
     expect(shouldFallback(undefined)).toBe(true)
   })
 
+  test("switches on ANY error status/type: 200 SSE errors, 422, 3xx, no-route, output-limit", () => {
+    // Real shape: HTTP 200 with an SSE error body, core marks retryable.
+    expect(
+      shouldFallback({
+        type: "provider.internal",
+        status: 200,
+        message: "Model temporarily unavailable",
+        response: { body: '{"error":{"message":"Model temporarily unavailable"}}' },
+      }),
+    ).toBe(true)
+    expect(shouldFallback({ type: "provider.internal", status: 200, message: "upstream connection lost" })).toBe(true)
+    expect(shouldFallback({ status: 422 })).toBe(true)
+    expect(shouldFallback({ status: 302 })).toBe(true)
+    expect(shouldFallback({ type: "provider.no-route", message: "Model unavailable: 9router/coder" })).toBe(true)
+    expect(
+      shouldFallback({
+        type: "output-limit",
+        message: "Response still truncated after two output token limit continuations",
+      }),
+    ).toBe(true)
+  })
+
   test("rejects context and abort failures regardless of status", () => {
     expect(shouldFallback({ status: 400, type: "context.overflow" })).toBe(false)
     expect(shouldFallback({ type: "context.overflow" })).toBe(false)
@@ -401,6 +425,74 @@ describe("shouldFallback", () => {
   test("falls back on invalid requests: providers reject model-specifically", () => {
     expect(shouldFallback({ status: 400 })).toBe(true)
     expect(shouldFallback({ type: "provider.invalid-request", status: 400 })).toBe(true)
+  })
+
+  test("user interrupt never switches, via type, name or message (precedence over status)", () => {
+    expect(shouldFallback({ type: "aborted", message: "Step interrupted" })).toBe(false)
+    expect(shouldFallback({ message: "Step interrupted" })).toBe(false)
+    expect(shouldFallback({ name: "AbortError", message: "The operation was aborted" })).toBe(false)
+    expect(shouldFallback({ type: "cancelled" })).toBe(false)
+    expect(shouldFallback({ message: "Operation cancelled by user" })).toBe(false)
+    // Interrupt wins even over an otherwise-switchable status.
+    expect(shouldFallback({ type: "aborted", status: 200 })).toBe(false)
+    expect(isUserInterrupt({ type: "aborted", message: "Step interrupted" })).toBe(true)
+    expect(isUserInterrupt({ type: "provider.internal", status: 200, message: "Model temporarily unavailable" })).toBe(
+      false,
+    )
+  })
+})
+
+describe("isZeroOutputStep", () => {
+  test("length finish, 0 output tokens (reasoning aside), no parts => failure", () => {
+    expect(
+      isZeroOutputStep({ finish: "length", rawFinish: "length", content: [], tokens: { output: 0, reasoning: 32000 } }),
+    ).toBe(true)
+    expect(
+      isZeroOutputStep({
+        finish: "length",
+        tokens: { output: 0 },
+        parts: [{ type: "reasoning", text: "thinking out loud" }],
+      }),
+    ).toBe(true)
+  })
+
+  test("stop with empty output and 0 tokens => failure; with text => success", () => {
+    expect(isZeroOutputStep({ finish: "stop", tokens: { output: 0 }, parts: [] })).toBe(true)
+    expect(
+      isZeroOutputStep({ finish: "stop", tokens: { output: 0 }, parts: [{ type: "text", text: "hi" }] }),
+    ).toBe(false)
+  })
+
+  test("tool-calls never counts, even with 0 text output", () => {
+    expect(
+      isZeroOutputStep({ finish: "tool-calls", tokens: { output: 0 }, parts: [{ type: "tool", tool: "grep" }] }),
+    ).toBe(false)
+    expect(isZeroOutputStep({ finish: "tool-calls", tokens: { output: 0 }, parts: [] })).toBe(false)
+  })
+
+  test("non-zero output, error finish and user interrupt are not zero-output failures", () => {
+    expect(isZeroOutputStep({ finish: "length", tokens: { output: 10 }, parts: [] })).toBe(false)
+    expect(
+      isZeroOutputStep({
+        finish: "error",
+        error: { type: "aborted", message: "Step interrupted" },
+        tokens: { output: 0 },
+        parts: [],
+      }),
+    ).toBe(false)
+    expect(
+      isZeroOutputStep({ finish: "length", error: { type: "aborted", message: "Step interrupted" }, tokens: { output: 0 }, parts: [] }),
+    ).toBe(false)
+  })
+
+  test("reads tokens/parts nested on a message record; stop needs proven 0 tokens", () => {
+    expect(
+      isZeroOutputStep({ finish: "length", message: { tokens: { output: 0 }, content: [] } }),
+    ).toBe(true)
+    // No token info at all: a bare stop is not proven zero-output.
+    expect(isZeroOutputStep({ finish: "stop", parts: [] })).toBe(false)
+    // Length with no text/tool part is the proven truncated-empty shape even if tokens are absent.
+    expect(isZeroOutputStep({ finish: "length", parts: [] })).toBe(true)
   })
 })
 

@@ -9,12 +9,15 @@ import {
   eligibleReturnTier,
   findNext,
   findTier,
+  isUserInterrupt,
+  isZeroOutputStep,
   modelRef,
   orderForRetry,
   refKey,
   resolveTiers,
   sameModel,
   shouldFallback,
+  stepOutputTokens,
   tierCandidates,
   tierCooldown,
   validCooldown,
@@ -470,65 +473,18 @@ export default Plugin.define({
       }
     }
 
-    const onRetry = async (event: any) => {
-      const sessionID = event?.sessionID ? String(event.sessionID) : ""
-      if (!sessionID) return
-      if (!event.model) return
-      if (!shouldFallback(event.error)) return
-
-      let plan = plans.get(sessionID)
-      if (!plan) {
-        const session = await getSession(sessionID)
-        if (!session) return
-        const agentName = session.agent ?? (event.agent ? String(event.agent) : undefined)
-        const agent = agentConfig(agentName)
-        if (!agent) return
-        if (session.model && !sameModel(session.model, event.model)) return
-        plan = await planForRetry(String(agentName), agent, event.model)
-        if (!plan) return
-        plans.set(sessionID, plan)
-        note(
-          `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing}`,
-        )
-      } else {
-        // Agent switched mid-session: rebuild from the session's current agent.
-        const session = await getSession(sessionID)
-        if (session?.agent && session.agent !== plan.agent) {
-          const agent = agentConfig(session.agent)
-          if (!agent) {
-            plans.delete(sessionID)
-            return
-          }
-          if (session.model && !sameModel(session.model, event.model)) return
-          const rebuilt = await planForRetry(session.agent, agent, event.model)
-          if (!rebuilt) {
-            plans.delete(sessionID)
-            return
-          }
-          plan = rebuilt
-          plans.set(sessionID, plan)
-          note(
-            `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing} reason=agent-change`,
-          )
-        }
-      }
-
-      const agent = agentConfig(plan.agent)
-      if (!agent) {
-        plans.delete(sessionID)
-        return
-      }
-      const tiers = resolveTiers(agent, options.tiers)
-      if (tiers[plan.tierIndex]?.name !== plan.tierName) {
-        plans.delete(sessionID)
-        return
-      }
-      if (!sameModel(plan.current, event.model)) return
-
-      note(
-        `retry session=${sessionID} agent=${plan.agent} model=${refKey(plan.current)} tier=${plan.tierName} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
-      )
-
+    // Advance past plan.current after a failure: next candidate in the tier,
+    // else next tiers circularly, stopping after a full cycle. Shared by the
+    // retry hook and the event-path failures (zero-output step, execution
+    // failed) so the anti-loop ladder applies everywhere.
+    const advanceAfterFailure = async (
+      sessionID: string,
+      plan: Plan,
+      tiers: readonly ResolvedTier[],
+    ): Promise<Ref | undefined> => {
+      const startTier = plan.tierIndex
+      let probing = plan.probing
+      let current = plan
       let tierIndex = plan.tierIndex
       let candidates = plan.candidates
       let cursor = plan.cursor
@@ -544,23 +500,21 @@ export default Plugin.define({
             candidates,
             cursor: found.next,
             current: found.ref,
-            probing: tierIndex === plan.tierIndex && plan.probing,
+            probing: tierIndex === startTier && probing,
             cycleStart: plan.cycleStart,
             cycle,
             exhausted,
           })
-          event.decision = { retry: true, delay: 0 }
-          log(`${tiers[tierIndex].name} fallback agent=${plan.agent} model=${refKey(found.ref)}`)
-          return
+          return found.ref
         }
 
         if (!exhausted.includes(tierIndex)) exhausted.push(tierIndex)
         await markExhausted(plan.agent, tiers[tierIndex])
         const advance = advanceTier(tierIndex, tiers.length, plan.cycleStart, cycle, exhausted)
         if (!advance) {
-          // Full cycle(s) with no success: break out, no further retries.
+          // Full cycle(s) with no success: break out, no further switches.
           plans.set(sessionID, {
-            ...plan,
+            ...current,
             tierIndex,
             tierName: tiers[tierIndex].name,
             candidates,
@@ -579,8 +533,9 @@ export default Plugin.define({
         exhausted = advance.exhausted
         candidates = tierCandidates(tiers[tierIndex])
         cursor = 0
-        plan = {
-          ...plan,
+        probing = false
+        current = {
+          ...current,
           tierIndex,
           tierName: tiers[tierIndex].name,
           candidates,
@@ -590,6 +545,201 @@ export default Plugin.define({
           exhausted,
         }
         log(`${from} exhausted -> ${tiers[tierIndex].name} agent=${plan.agent} cycle=${cycle}`)
+      }
+    }
+
+    // Plan for an event-path failure (no retry event/model attached): the
+    // stored plan, validated, or rebuilt around the session's current model.
+    const planForFailedSession = async (sessionID: string): Promise<Plan | undefined> => {
+      const existing = plans.get(sessionID)
+      if (existing) {
+        const agent = agentConfig(existing.agent)
+        if (!agent) {
+          plans.delete(sessionID)
+          note(`failure switch declined session=${sessionID} reason=agent-not-configured agent=${existing.agent}`)
+          return
+        }
+        const tiers = resolveTiers(agent, options.tiers)
+        if (tiers[existing.tierIndex]?.name !== existing.tierName) {
+          plans.delete(sessionID)
+          note(`failure switch declined session=${sessionID} reason=tier-changed agent=${existing.agent}`)
+          return
+        }
+        return existing
+      }
+      const session = await getSession(sessionID)
+      const agentName = session?.agent
+      const agent = agentConfig(agentName)
+      if (!session?.model) {
+        note(`failure switch declined session=${sessionID} reason=no-session-model`)
+        return
+      }
+      if (!agentName || !agent) {
+        note(`failure switch declined session=${sessionID} reason=agent-not-configured agent=${agentName ?? "-"}`)
+        return
+      }
+      const plan = await planForRetry(agentName, agent, session.model)
+      if (!plan) {
+        note(`failure switch declined session=${sessionID} reason=no-plan`)
+        return
+      }
+      plans.set(sessionID, plan)
+      note(
+        `failure plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing}`,
+      )
+      return plan
+    }
+
+    const switchAfterFailure = async (sessionID: string, reason: string) => {
+      const plan = await planForFailedSession(sessionID)
+      if (!plan) return
+      const agent = agentConfig(plan.agent)
+      if (!agent) return
+      const tiers = resolveTiers(agent, options.tiers)
+      note(
+        `${reason} session=${sessionID} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
+      )
+      const found = await advanceAfterFailure(sessionID, plan, tiers)
+      if (found) {
+        log(`${reason} fallback session=${sessionID} agent=${plan.agent} model=${refKey(found)}`)
+      } else {
+        note(`${reason} declined session=${sessionID} reason=no-next-model agent=${plan.agent}`)
+      }
+    }
+
+    // step.ended data carries tokens but no parts; fetch the step's parts
+    // from session context to confirm there is no text/tool output.
+    const contextStepParts = async (sessionID: string, assistantMessageID?: string): Promise<unknown> => {
+      try {
+        const raw: any = await ctx.session.context({ sessionID })
+        const messages = Array.isArray(raw) ? raw : (raw?.messages ?? raw?.data)
+        if (!Array.isArray(messages) || messages.length === 0) return
+        const match =
+          (assistantMessageID
+            ? messages.find(
+                (m: any) => m?.id === assistantMessageID || m?.messageID === assistantMessageID,
+              )
+            : undefined) ??
+          [...messages].reverse().find((m: any) => !m?.role || m.role === "assistant")
+        if (!match) return
+        return match.parts ?? match.content ?? match.message?.parts ?? match.message?.content
+      } catch {
+        return
+      }
+    }
+
+    const onRetry = async (event: any) => {
+      const sessionID = event?.sessionID ? String(event.sessionID) : ""
+      const modelDesc = event.model ? refKey(event.model) : "-"
+      if (!sessionID) {
+        note(`retry declined reason=no-session-id model=${modelDesc}`)
+        return
+      }
+      if (!event.model) {
+        note(`retry declined session=${sessionID} reason=no-model`)
+        return
+      }
+      if (!shouldFallback(event.error)) {
+        const reason = isUserInterrupt(event.error) ? "user-interrupt" : "context-overflow"
+        note(
+          `retry declined session=${sessionID} model=${modelDesc} reason=${reason} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
+        )
+        return
+      }
+
+      let plan = plans.get(sessionID)
+      if (!plan) {
+        const session = await getSession(sessionID)
+        if (!session) {
+          note(`retry declined session=${sessionID} model=${modelDesc} reason=session-not-found`)
+          return
+        }
+        const agentName = session.agent ?? (event.agent ? String(event.agent) : undefined)
+        const agent = agentConfig(agentName)
+        if (!agent) {
+          note(
+            `retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=${agentName ?? "-"}`,
+          )
+          return
+        }
+        if (session.model && !sameModel(session.model, event.model)) {
+          note(
+            `retry declined session=${sessionID} reason=model-mismatch sessionModel=${refKey(session.model)} eventModel=${modelDesc}`,
+          )
+          return
+        }
+        plan = await planForRetry(String(agentName), agent, event.model)
+        if (!plan) {
+          note(`retry declined session=${sessionID} model=${modelDesc} reason=no-plan`)
+          return
+        }
+        plans.set(sessionID, plan)
+        note(
+          `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing}`,
+        )
+      } else {
+        // Agent switched mid-session: rebuild from the session's current agent.
+        const session = await getSession(sessionID)
+        if (session?.agent && session.agent !== plan.agent) {
+          const agent = agentConfig(session.agent)
+          if (!agent) {
+            plans.delete(sessionID)
+            note(
+              `retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=${session.agent}`,
+            )
+            return
+          }
+          if (session.model && !sameModel(session.model, event.model)) {
+            note(
+              `retry declined session=${sessionID} reason=model-mismatch sessionModel=${refKey(session.model)} eventModel=${modelDesc}`,
+            )
+            return
+          }
+          const rebuilt = await planForRetry(session.agent, agent, event.model)
+          if (!rebuilt) {
+            plans.delete(sessionID)
+            note(`retry declined session=${sessionID} model=${modelDesc} reason=no-plan`)
+            return
+          }
+          plan = rebuilt
+          plans.set(sessionID, plan)
+          note(
+            `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing} reason=agent-change`,
+          )
+        }
+      }
+
+      const agent = agentConfig(plan.agent)
+      if (!agent) {
+        plans.delete(sessionID)
+        note(`retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=${plan.agent}`)
+        return
+      }
+      const tiers = resolveTiers(agent, options.tiers)
+      if (tiers[plan.tierIndex]?.name !== plan.tierName) {
+        plans.delete(sessionID)
+        note(
+          `retry declined session=${sessionID} model=${modelDesc} reason=tier-changed agent=${plan.agent} planTier=${plan.tierName}`,
+        )
+        return
+      }
+      if (!sameModel(plan.current, event.model)) {
+        note(
+          `retry declined session=${sessionID} reason=stale-model planModel=${refKey(plan.current)} eventModel=${modelDesc}`,
+        )
+        return
+      }
+
+      note(
+        `retry session=${sessionID} agent=${plan.agent} model=${refKey(plan.current)} tier=${plan.tierName} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
+      )
+
+      const found = await advanceAfterFailure(sessionID, plan, tiers)
+      if (found) {
+        event.decision = { retry: true, delay: 0 }
+        log(
+          `${plans.get(sessionID)?.tierName ?? tiers[plan.tierIndex].name} fallback agent=${plan.agent} model=${refKey(found)}`,
+        )
       }
     }
 
@@ -681,14 +831,50 @@ export default Plugin.define({
       const sessionID = data.sessionID ? String(data.sessionID) : ""
       if (!sessionID) return
       if (event.type === "session.step.ended") {
-        if (data.finish !== "error") await closeProbe(sessionID)
+        if (data.finish !== "error") {
+          if (isUserInterrupt(data.error)) {
+            note(`step.ended user interrupt session=${sessionID}; ignoring`)
+          } else {
+            let step: any = data
+            const out = stepOutputTokens(data)
+            if (
+              (data.finish === "length" || data.finish === "stop") &&
+              (out === undefined || out === 0)
+            ) {
+              const parts = await contextStepParts(
+                sessionID,
+                data.assistantMessageID ? String(data.assistantMessageID) : undefined,
+              )
+              if (parts !== undefined) step = { ...data, parts }
+            }
+            // Zero-output step: a failure episode, not a success — switch
+            // models for the next step instead of closing the probe.
+            if (isZeroOutputStep(step)) await switchAfterFailure(sessionID, "zero-output")
+            else await closeProbe(sessionID)
+          }
+        }
         return
       }
       if (event.type === "session.execution.succeeded") {
         await closeProbe(sessionID)
         return
       }
-      if (event.type === "session.execution.failed" || event.type === "session.execution.interrupted") {
+      if (event.type === "session.execution.failed") {
+        // Covers pre-step failures (e.g. provider.no-route) that never reach
+        // the retry hook: switch for the next attempt, bounded by the ladder.
+        if (shouldFallback(data.error)) {
+          await reopenProbe(sessionID)
+          await switchAfterFailure(sessionID, "execution-failed")
+        } else {
+          const reason = isUserInterrupt(data.error) ? "user-interrupt" : "context-overflow"
+          note(
+            `execution.failed declined session=${sessionID} reason=${reason} type=${data.error?.type ?? "-"} status=${data.error?.status ?? "-"} message=${String(data.error?.message ?? "").slice(0, 160)}`,
+          )
+          await reopenProbe(sessionID)
+        }
+        return
+      }
+      if (event.type === "session.execution.interrupted") {
         await reopenProbe(sessionID)
         return
       }

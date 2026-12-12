@@ -196,13 +196,18 @@ tiers are open.
 
 ### Which errors trigger fallback
 
-Fallback happens for HTTP `400, 401, 402, 403, 404, 408, 409, 425, 429` and
-`5xx`, and for errors with no status. Invalid requests fall back too:
-providers reject requests model-specifically (unsupported params or features
-per route), so the next model may accept the same request. It does **not**
-happen for context-overflow, abort, or cancel errors, nor for other statuses
-— those surface natively. (A free-tier `429 provider.free-limit` therefore
-advances to the next model, exactly like any other `429`.)
+Fallback happens on **any** error except user interrupts and
+context-overflow: whatever the HTTP status (including `200` errors reported
+over SSE, `422`, `3xx`), provider errors with no status, `no-route`, and
+`output-limit`. Providers reject requests model-specifically (unsupported
+params or features per route, per-model availability), so the next model may
+accept the same request; the tier/cycle ladder bounds the total switches per
+failure episode. User interrupts (abort/cancel/`Step interrupted`, matched
+on type, name or message) and context-overflow never switch. A step that
+ends `length`/`stop` with zero output tokens and no text/tool parts also
+switches for the next step instead of counting as a success — as does a
+pre-step `execution.failed` (e.g. `provider.no-route`), via the same ladder.
+Every declined retry is logged with its reason.
 
 Selecting a model manually mid-session (model picker or API) re-anchors the
 plan: the selected model becomes current in its tier (tier 0 when it belongs
