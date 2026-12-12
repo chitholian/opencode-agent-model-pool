@@ -6,12 +6,16 @@
   "main": "./index.ts",
   "exports": {
     ".": "./index.ts",
+    "./tui": "./tui.ts",
     "./schema/config.json": "./schema/config.json",
     "./package.json": "./package.json"
   },
   "files": [
     "index.ts",
+    "tui.ts",
+    "config-store.ts",
     "pool.ts",
+    "toast-rpc.ts",
     "schema"
   ],
   "keywords": [

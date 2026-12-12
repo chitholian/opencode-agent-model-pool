@@ -20,6 +20,9 @@ const makeHarness = () => {
   const storage = new Map<string, any>()
   const hooks = new Map<string, any>()
   const queue: any[] = []
+  const rpcRegistered: any[] = []
+  const emitted: any[] = []
+  let emitBehavior: () => Promise<void> = async () => {}
   let wake: (() => void) | undefined
 
   const ctx: any = {
@@ -57,6 +60,19 @@ const makeHarness = () => {
         return { dispose: async () => {} }
       },
     },
+    rpc: {
+      register: async (definition: any, handlers: any) => {
+        rpcRegistered.push({ definition, handlers })
+        return {
+          events: {
+            emit: async (name: string, data: any) => {
+              emitted.push({ name, data })
+              await emitBehavior()
+            },
+          },
+        }
+      },
+    },
     event: {
       subscribe: async function* ({ signal }: any) {
         while (!signal?.aborted) {
@@ -83,7 +99,18 @@ const makeHarness = () => {
     await until(() => switches.some((s) => s.sessionID === sessionID))
   }
 
-  return { ctx, sessions, contexts, switches, hooks, push, created }
+  return {
+    ctx,
+    sessions,
+    contexts,
+    switches,
+    hooks,
+    push,
+    created,
+    rpcRegistered,
+    emitted,
+    setEmitBehavior: (fn: () => Promise<void>) => void (emitBehavior = fn),
+  }
 }
 
 describe("retry hook (index wiring)", () => {
@@ -232,6 +259,165 @@ describe("session.execution.failed (index wiring)", () => {
       })
       await sleep(80)
       expect(h.switches.filter((s) => s.sessionID === "sfailabort")).toHaveLength(1)
+    } finally {
+      await dispose()
+    }
+  })
+})
+
+describe("model-switch toast RPC (index wiring)", () => {
+  test("registers the switch contract and emits once on a retry switch, not on the initial pick", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      expect(h.rpcRegistered).toHaveLength(1)
+      const definition = h.rpcRegistered[0].definition
+      expect(definition.id).toBe("agent-model-pool")
+      expect(definition.events.switch.schema.required).toEqual(["message"])
+      expect(definition.events.switch.schema.additionalProperties).toBe(false)
+
+      await h.created("stoast")
+      expect(h.emitted).toHaveLength(0)
+
+      const event: any = {
+        sessionID: "stoast",
+        model: { providerID: "a", id: "x" },
+        error: { type: "provider.internal", status: 504, message: "Model temporarily unavailable" },
+      }
+      await h.hooks.get("retry")(event)
+      expect(event.decision).toEqual({ retry: true, delay: 0 })
+      expect(h.emitted).toEqual([
+        {
+          name: "switch",
+          data: {
+            title: "Model pool",
+            message: "a/x → a/y (provider.internal 504 Model temporarily unavailable)",
+            variant: "warning",
+            duration: 5000,
+            sessionID: "stoast",
+          },
+        },
+      ])
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("declined retry (user interrupt) emits nothing", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("stoastabort")
+      const event: any = {
+        sessionID: "stoastabort",
+        model: { providerID: "a", id: "x" },
+        error: { type: "aborted", message: "Step interrupted" },
+      }
+      await h.hooks.get("retry")(event)
+      expect(h.emitted).toHaveLength(0)
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("exhausted ladder emits only for actual switches, none for the final decline", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("stoastexh")
+      for (let i = 0; i < 12; i++) {
+        const event: any = {
+          sessionID: "stoastexh",
+          model: h.switches.at(-1).model,
+          error: { type: "provider.internal", status: 500, message: "boom" },
+        }
+        await h.hooks.get("retry")(event)
+        if (!event.decision) break
+      }
+      // One toast per successful switch after the initial pick, no more.
+      expect(h.emitted.length).toBe(h.switches.length - 1)
+      expect(h.emitted.length).toBeGreaterThan(0)
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("zero-output step.ended emits with the zero-output cause; tool-calls emits nothing", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("stoastzero")
+      h.push({
+        type: "session.step.ended",
+        data: {
+          sessionID: "stoastzero",
+          finish: "length",
+          tokens: { output: 0 },
+          content: [],
+        },
+      })
+      await until(() => h.emitted.length >= 1)
+      expect(h.emitted).toHaveLength(1)
+      expect(h.emitted[0].name).toBe("switch")
+      expect(h.emitted[0].data.message).toBe("a/x → a/y (zero-output finish=length output=0)")
+      expect(h.emitted[0].data.variant).toBe("warning")
+
+      await h.created("stoasttool")
+      h.push({
+        type: "session.step.ended",
+        data: {
+          sessionID: "stoasttool",
+          finish: "tool-calls",
+          tokens: { output: 0 },
+          parts: [{ type: "tool", tool: "grep" }],
+        },
+      })
+      await sleep(80)
+      expect(h.emitted).toHaveLength(1)
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("execution.failed no-route emits with the error cause", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("stoastfail")
+      h.push({
+        type: "session.execution.failed",
+        data: {
+          sessionID: "stoastfail",
+          error: { type: "provider.no-route", message: "Model unavailable: a/x" },
+        },
+      })
+      await until(() => h.emitted.length >= 1)
+      expect(h.emitted).toHaveLength(1)
+      expect(h.emitted[0].data.message).toBe("a/x → a/y (provider.no-route Model unavailable: a/x)")
+      expect(h.emitted[0].data.sessionID).toBe("stoastfail")
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("a rejecting emit does not block or break the switch", async () => {
+    const h = makeHarness()
+    h.setEmitBehavior(async () => {
+      throw new Error("no TUI attached")
+    })
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("stoastreject")
+      const event: any = {
+        sessionID: "stoastreject",
+        model: { providerID: "a", id: "x" },
+        error: { type: "provider.internal", status: 200, message: "down" },
+      }
+      await h.hooks.get("retry")(event)
+      expect(h.switches.at(-1)).toEqual({ sessionID: "stoastreject", model: { providerID: "a", id: "y" } })
+      expect(event.decision).toEqual({ retry: true, delay: 0 })
+      await sleep(20)
+      expect(h.emitted).toHaveLength(1)
     } finally {
       await dispose()
     }

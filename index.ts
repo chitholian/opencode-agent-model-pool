@@ -1,7 +1,9 @@
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, watch, type FSWatcher } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
+import { configFilePath, loadConfig, validateConfig } from "./config-store"
 import { Plugin } from "@opencode/plugin"
+import { SwitchToast } from "./toast-rpc"
 import {
   advanceTier,
   circuitHalfOpen,
@@ -37,11 +39,6 @@ type SessionInfo = {
   model?: Ref
 }
 
-const CONFIG_HOME = process.env.XDG_CONFIG_HOME
-  ? join(process.env.XDG_CONFIG_HOME, "opencode")
-  : join(homedir(), ".config", "opencode")
-
-const CONFIG_FILE = join(CONFIG_HOME, "agent-model-pool.json")
 const LOG = "[agent-model-pool]"
 
 // Own log file beside OpenCode's (its convention: $XDG_DATA_HOME/opencode/log/).
@@ -75,33 +72,124 @@ export default Plugin.define({
     const warn = (...parts: unknown[]) => writeLog("WARN", parts)
     const note = (...parts: unknown[]) => writeLog("INFO", parts)
 
-    const loadOptions = (): PluginOptions => {
-      const inline = ctx.options as unknown as PluginOptions | undefined
-      if (inline && Object.keys(inline).length > 0) return inline
+    // Server ctx has no ui.toast: bridge switch toasts to the ./tui
+    // companion over RPC. Missing/failing rpc must never break switching.
+    let switchRpc: { events: { emit: (...args: any[]) => Promise<void> } } | undefined
+    try {
+      switchRpc = (await ctx.rpc?.register(SwitchToast, {})) as typeof switchRpc
+    } catch {}
+
+    // Fire-and-forget: a toast failure (or no TUI subscribed) is dropped
+    // silently and never blocks or breaks the model switch.
+    const notifySwitch = (from: Ref, to: Ref, cause: string, sessionID?: string) => {
+      if (!switchRpc) return
+      const text = cause.replace(/\s+/g, " ").trim().slice(0, 120) || "failure"
       try {
-        return JSON.parse(readFileSync(CONFIG_FILE, "utf8")) as PluginOptions
+        void Promise.resolve(
+          switchRpc.events.emit("switch", {
+            title: "Model pool",
+            message: `${refKey(from)} → ${refKey(to)} (${text})`,
+            variant: "warning",
+            duration: 5000,
+            ...(sessionID ? { sessionID } : {}),
+          }),
+        ).catch(() => {})
+      } catch {}
+    }
+
+    const errorCause = (error: any): string =>
+      [
+        error?.type,
+        error?.status !== undefined && error?.status !== null ? error.status : undefined,
+        error?.message ? String(error.message).replace(/\s+/g, " ").trim() : undefined,
+      ]
+        .filter((part) => part !== undefined && part !== null && String(part).length > 0)
+        .map(String)
+        .join(" ")
+
+    const inlineOptions = (): PluginOptions | undefined => {
+      const inline = ctx.options as unknown as PluginOptions | undefined
+      return inline && Object.keys(inline).length > 0 ? inline : undefined
+    }
+
+    const loadOptions = (): PluginOptions => {
+      const inline = inlineOptions()
+      if (inline) return inline
+      try {
+        return loadConfig(configFilePath()).doc as PluginOptions
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code
-        if (code !== "ENOENT") warn(`failed to read ${CONFIG_FILE}:`, error)
+        warn(`failed to read ${configFilePath()}:`, error)
         return { agents: {} }
       }
     }
 
-    const options = loadOptions()
+    let options = loadOptions()
 
-    for (const [agentName, agent] of Object.entries(options.agents ?? {})) {
-      for (const [index, tier] of (agent.tiers ?? []).entries()) {
-        const name = tier.name?.trim() || `tier${index + 1}`
-        const base = options.tiers?.[name]
-        const startFrom = tier.startFrom !== undefined ? tier.startFrom : base?.startFrom
-        if (startFrom !== undefined && startFrom !== "random" && startFrom !== "first") {
-          warn(`invalid startFrom "${startFrom}" for ${agentName} tier ${index}; using random`)
+    const warnInvalidOptions = (opts: PluginOptions) => {
+      for (const [agentName, agent] of Object.entries(opts.agents ?? {})) {
+        for (const [index, tier] of (agent.tiers ?? []).entries()) {
+          const name = tier.name?.trim() || `tier${index + 1}`
+          const base = opts.tiers?.[name]
+          const startFrom = tier.startFrom !== undefined ? tier.startFrom : base?.startFrom
+          if (startFrom !== undefined && startFrom !== "random" && startFrom !== "first") {
+            warn(`invalid startFrom "${startFrom}" for ${agentName} tier ${index}; using random`)
+          }
+          const cooldownSeconds =
+            tier.cooldownSeconds !== undefined ? tier.cooldownSeconds : base?.cooldownSeconds
+          if (cooldownSeconds !== undefined && validCooldown(cooldownSeconds) === undefined) {
+            warn(`invalid cooldownSeconds for ${agentName} tier ${index}; ignoring it`)
+          }
         }
-        const cooldownSeconds =
-          tier.cooldownSeconds !== undefined ? tier.cooldownSeconds : base?.cooldownSeconds
-        if (cooldownSeconds !== undefined && validCooldown(cooldownSeconds) === undefined) {
-          warn(`invalid cooldownSeconds for ${agentName} tier ${index}; ignoring it`)
-        }
+      }
+    }
+
+    warnInvalidOptions(options)
+
+    // Re-read the config file and swap it in. A parse/validation failure
+    // keeps the previous good options — never an empty fallback.
+    const reload = (): boolean => {
+      if (inlineOptions()) return false
+      let candidate: PluginOptions
+      try {
+        candidate = loadConfig(configFilePath()).doc as PluginOptions
+      } catch (error) {
+        warn(`config reload failed; keeping previous options:`, error)
+        return false
+      }
+      const errors = validateConfig(candidate)
+      if (errors.length) {
+        warn(`config reload rejected; keeping previous options:`, errors.join("; "))
+        return false
+      }
+      options = candidate
+      plans.clear()
+      warnInvalidOptions(options)
+      log(`config reloaded from ${configFilePath()}`)
+      return true
+    }
+
+    // Watch the config directory (not the file) so atomic tmp+rename swaps
+    // by the TUI editor are seen; debounce bursts of events.
+    let watcher: FSWatcher | undefined
+    let reloadTimer: ReturnType<typeof setTimeout> | undefined
+    if (!inlineOptions()) {
+      try {
+        const file = configFilePath()
+        watcher = watch(dirname(file), (_event: unknown, filename: unknown) => {
+          if (filename !== basename(file)) return
+          if (reloadTimer) clearTimeout(reloadTimer)
+          reloadTimer = setTimeout(() => {
+            try {
+              reload()
+            } catch (error) {
+              warn("config reload failed:", error)
+            }
+          }, 150)
+          ;(reloadTimer as unknown as { unref?: () => void }).unref?.()
+        })
+        watcher.unref?.()
+      } catch (error) {
+        warn(`failed to watch ${configFilePath()}:`, error)
       }
     }
 
@@ -481,7 +569,9 @@ export default Plugin.define({
       sessionID: string,
       plan: Plan,
       tiers: readonly ResolvedTier[],
+      cause: string,
     ): Promise<Ref | undefined> => {
+      const failedRef = plan.current
       const startTier = plan.tierIndex
       let probing = plan.probing
       let current = plan
@@ -505,6 +595,7 @@ export default Plugin.define({
             cycle,
             exhausted,
           })
+          notifySwitch(failedRef, found.ref, cause, sessionID)
           return found.ref
         }
 
@@ -590,7 +681,7 @@ export default Plugin.define({
       return plan
     }
 
-    const switchAfterFailure = async (sessionID: string, reason: string) => {
+    const switchAfterFailure = async (sessionID: string, reason: string, cause: string = reason) => {
       const plan = await planForFailedSession(sessionID)
       if (!plan) return
       const agent = agentConfig(plan.agent)
@@ -599,7 +690,7 @@ export default Plugin.define({
       note(
         `${reason} session=${sessionID} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
       )
-      const found = await advanceAfterFailure(sessionID, plan, tiers)
+      const found = await advanceAfterFailure(sessionID, plan, tiers, cause)
       if (found) {
         log(`${reason} fallback session=${sessionID} agent=${plan.agent} model=${refKey(found)}`)
       } else {
@@ -734,7 +825,7 @@ export default Plugin.define({
         `retry session=${sessionID} agent=${plan.agent} model=${refKey(plan.current)} tier=${plan.tierName} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
       )
 
-      const found = await advanceAfterFailure(sessionID, plan, tiers)
+      const found = await advanceAfterFailure(sessionID, plan, tiers, errorCause(event.error) || "retry")
       if (found) {
         event.decision = { retry: true, delay: 0 }
         log(
@@ -849,8 +940,17 @@ export default Plugin.define({
             }
             // Zero-output step: a failure episode, not a success — switch
             // models for the next step instead of closing the probe.
-            if (isZeroOutputStep(step)) await switchAfterFailure(sessionID, "zero-output")
-            else await closeProbe(sessionID)
+            if (isZeroOutputStep(step)) {
+              const outTokens = stepOutputTokens(step)
+              const cause = [
+                "zero-output",
+                data.finish ? `finish=${data.finish}` : undefined,
+                outTokens !== undefined ? `output=${outTokens}` : undefined,
+              ]
+                .filter(Boolean)
+                .join(" ")
+              await switchAfterFailure(sessionID, "zero-output", cause)
+            } else await closeProbe(sessionID)
           }
         }
         return
@@ -864,7 +964,7 @@ export default Plugin.define({
         // the retry hook: switch for the next attempt, bounded by the ladder.
         if (shouldFallback(data.error)) {
           await reopenProbe(sessionID)
-          await switchAfterFailure(sessionID, "execution-failed")
+          await switchAfterFailure(sessionID, "execution-failed", errorCause(data.error) || "execution-failed")
         } else {
           const reason = isUserInterrupt(data.error) ? "user-interrupt" : "context-overflow"
           note(
@@ -928,10 +1028,12 @@ export default Plugin.define({
 
     const agents = Object.keys(options.agents ?? {})
     log(`loaded for ${agents.length} agent(s)`, agents)
-    if (agents.length === 0) log(`no agents configured in ${CONFIG_FILE}`)
+    if (agents.length === 0) log(`no agents configured in ${configFilePath()}`)
 
     return async () => {
       controller.abort()
+      if (reloadTimer) clearTimeout(reloadTimer)
+      watcher?.close()
       await promptHook.dispose()
       await retryHook.dispose()
     }

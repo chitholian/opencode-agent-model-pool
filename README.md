@@ -214,12 +214,56 @@ plan: the selected model becomes current in its tier (tier 0 when it belongs
 to no tier) with a fresh failure cycle, in both child and primary sessions.
 The plugin's own switches are ignored by this rule.
 
+When a failure switch actually changes the model, the TUI shows a
+`warning` toast — `Model pool`, e.g. `a/x → a/y (provider.internal 504 …)` —
+bridged from the server plugin to the `./tui` companion over RPC. It is
+fire-and-forget: with no TUI attached the toast is silently dropped and
+the switch is unaffected. Initial picks, model restores, probe-backs,
+manual selections, and declined/exhausted failures show no toast.
+
 ### Validation
 
 Model lists are validated **lazily, at each pickup**, against the live model
 catalog: missing, disabled, non-chat, or variant-less entries are skipped
 (with a one-time log line per agent/model/reason). A typo in the config costs
 you that entry, not the plugin.
+
+## TUI editor (`/model-pool`)
+
+Running `/model-pool` in OpenCode (or picking **Model pool editor** from the
+command palette) opens a dialog editor for
+`~/.config/opencode/agent-model-pool.json` (`$XDG_CONFIG_HOME/opencode/…`
+when that variable is set). It edits top-level tiers and per-agent
+configuration:
+
+- **Top-level tiers**: add/delete tiers, add/remove/reorder models (a searchable
+  picker over the live model list). `startFrom` / `cooldownSeconds` are shown
+  but hand-edited (they live-reload, see below).
+- **Agents**: pick an agent, then one of its ladder tiers. An agent tier with
+  its own `models` list edits that list; a tier with no own list keeps
+  inheriting — adds go to `addModels`, removals record `skipModels` — so
+  inherited values are never silently materialized as an agent's own list.
+  Tier references (`{ "name": … }` entries) can be added to / removed from a
+  ladder. Rename (delete + recreate) and editing
+  `startFrom`/`cooldownSeconds` are not supported in the editor.
+
+Reordering is via the Ctrl+Up/Ctrl+Down shortcuts only (one step per action,
+on the selected row), and applies to stored ordered lists only: top-level
+`models`, per-agent own `models`, `addModels`, and an agent's tier ladder
+(`agents[x].tiers[]`). Inherited models are never reorderable (that would
+copy the inherited list into the agent tier), and `skipModels` has no order.
+
+Every action **saves immediately** (no staging): the document is validated
+before anything is written, a rotating backup of the previous file is kept
+at `agent-model-pool.json.bak`, and the write is atomic (temp file +
+rename). If the file changed on disk since the editor loaded it, the save is
+refused and the file left untouched. Unknown config fields are preserved.
+
+The server plugin watches the config directory and **hot-reloads** on every
+change — editor saves and hand edits alike (~150 ms debounce) — swapping in
+the new options and clearing in-flight plans. A file that fails to parse or
+validate is rejected with a warning in the plugin log; the previous good
+options stay in effect.
 
 ### Logging
 
@@ -239,11 +283,16 @@ Layout:
 
 ```
 index.ts            Plugin wiring: hooks (session.created, prompt, retry,
-                    step/execution events), circuits, logging
+                    step/execution events), circuits, logging,
+                    config hot-reload (fs.watch)
+tui.ts              /model-pool dialog editor (top-level tiers + per-agent)
+config-store.ts     Config path/loading, validation, atomic save with
+                    .bak backup and optimistic-concurrency guard
 pool.ts             Pure logic: ref parsing, tier resolution/inheritance,
                     pickup ordering, circular advance, eligibility
 schema/config.json  JSON Schema for the config file
-test/               bun:test suites for pool.ts
+test/               bun:test suites for pool.ts, config-store.ts,
+                    index.ts wiring, hot-reload, and tui.ts flows
 ```
 
 Note: don't run other model-fallback plugins at the same time — two plugins

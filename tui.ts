@@ -1,0 +1,686 @@
+import { define } from "@opencode/plugin/tui/plugin"
+import {
+  configFilePath,
+  fileStore,
+  type ConfigDocument,
+  type ConfigStore,
+  type LoadedConfig,
+} from "./config-store"
+import { parseModels, parseRef, refKey } from "./pool"
+import { SwitchToast } from "./toast-rpc"
+
+// Minimal structural slice of the TUI context this editor uses. Keeping it
+// structural (instead of importing the full Context type) makes the flows
+// unit-testable with a mocked ctx.
+export type ModelLike = {
+  providerID: string
+  id?: string
+  modelID?: string
+  name?: string
+  enabled?: boolean
+}
+
+export type DialogOption<V> = {
+  title: string
+  value: V
+  description?: string
+  category?: string
+}
+
+export interface TuiContextLike {
+  ui: {
+    dialog: {
+      select: <V>(options: {
+        title: string
+        placeholder?: string
+        options: readonly DialogOption<V>[]
+        current?: V
+        search?: (query: string, options: readonly DialogOption<V>[]) => readonly DialogOption<V>[]
+        actions?: readonly {
+          bind: string
+          title: string
+          side?: "left" | "right"
+          selection?: "required" | "none"
+          onTrigger: (value: V) => void
+        }[]
+      }) => Promise<V | undefined>
+      prompt: (options: {
+        title: string
+        description?: string
+        placeholder?: string
+      }) => Promise<string | undefined>
+      confirm: (options: { title: string; message: string }) => Promise<boolean | undefined>
+      alert: (options: { title: string; message: string }) => Promise<void>
+      clear: () => void
+    }
+    toast: {
+      show: (options: {
+        title?: string
+        message: string
+        variant?: "info" | "success" | "warning" | "error"
+      }) => void
+    }
+  }
+  data: {
+    location: {
+      model: {
+        list: (location?: unknown) => readonly ModelLike[] | undefined
+        sync?: (location?: unknown) => Promise<void>
+      }
+    }
+  }
+}
+
+type MutResult = { ok: true; message: string } | { ok: false; message: string }
+const ok = (message: string): MutResult => ({ ok: true, message })
+const fail = (message: string): MutResult => ({ ok: false, message })
+
+const errText = (error: unknown) => (error instanceof Error ? error.message : String(error))
+const cloneDoc = (doc: ConfigDocument): ConfigDocument => JSON.parse(JSON.stringify(doc)) as ConfigDocument
+
+// Client model lists differ in shape (bare id vs modelID vs compound id);
+// normalise to the pool's provider/model[#variant] string form.
+const modelRefString = (model: ModelLike): string | undefined => {
+  const bare =
+    model.modelID ??
+    (model.id?.startsWith(`${model.providerID}/`) ? model.id.slice(model.providerID.length + 1) : model.id)
+  return bare ? `${model.providerID}/${bare}` : undefined
+}
+
+const tierInfo = (tier: any): string => {
+  const parts: string[] = []
+  if (tier?.startFrom !== undefined) parts.push(`startFrom: ${tier.startFrom}`)
+  if (tier?.cooldownSeconds !== undefined) parts.push(`cooldownSeconds: ${tier.cooldownSeconds}`)
+  return parts.length ? ` · ${parts.join(" · ")}` : ""
+}
+
+// All persistence goes through the injected store (direct fs today), so the
+// write path could be swapped (e.g. RPC to the server) without touching
+// these dialogs. Every action loads fresh, mutates a copy, and saves
+// immediately — there is no staging or dirty state.
+export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore): Promise<void> => {
+  const { dialog, toast } = ctx.ui
+
+  const loadFresh = async (): Promise<LoadedConfig | undefined> => {
+    try {
+      return store.load()
+    } catch (error) {
+      await dialog.alert({ title: "Model pool", message: `Could not load the config: ${errText(error)}` })
+      return undefined
+    }
+  }
+
+  const apply = async (loaded: LoadedConfig, mutate: (doc: ConfigDocument) => MutResult) => {
+    const doc = cloneDoc(loaded.doc)
+    const result = mutate(doc)
+    if (!result.ok) {
+      toast.show({ message: result.message, variant: "error" })
+      return
+    }
+    try {
+      store.save(doc, loaded.text)
+      toast.show({ message: result.message, variant: "success" })
+    } catch (error) {
+      await dialog.alert({
+        title: "Model pool",
+        message: `Could not save; the config file was left untouched.\n\n${errText(error)}`,
+      })
+    }
+  }
+
+  // Searchable picker over the live model list. Free-text entry is used
+  // only when the live list is unavailable/empty.
+  const pickModel = async (): Promise<string | undefined> => {
+    const byRef = new Map<string, string>()
+    try {
+      await ctx.data.location.model.sync?.()
+      for (const model of ctx.data.location.model.list() ?? []) {
+        if (model.enabled === false) continue
+        const ref = modelRefString(model)
+        if (ref && !byRef.has(ref)) {
+          byRef.set(ref, model.name && model.name !== ref ? `${model.name} (${ref})` : ref)
+        }
+      }
+    } catch {}
+    if (!byRef.size) {
+      const text = await dialog.prompt({
+        title: "Add model",
+        description: "No live model list available. Enter a model reference as provider/model[#variant].",
+        placeholder: "provider/model",
+      })
+      return text?.trim() || undefined
+    }
+    return dialog.select({
+      title: "Add model",
+      placeholder: "Search models…",
+      options: [...byRef].map(([value, title]) => ({ title, value, description: value })),
+      search: (query, options) =>
+        query
+          ? options.filter((o) => `${o.title} ${o.value}`.toLowerCase().includes(query.toLowerCase()))
+          : options,
+    })
+  }
+
+  const addModelToList = (list: string[], ref: string, where: string): MutResult => {
+    const parsed = parseRef(ref)
+    if (!parsed) return fail(`"${ref}" is not a valid model reference (provider/model[#variant]).`)
+    const key = refKey(parsed)
+    if (list.some((m) => parseRef(m) && refKey(parseRef(m)!) === key)) {
+      return fail(`Model ${ref} is already in ${where}.`)
+    }
+    list.push(ref)
+    return ok(`Added ${ref} to ${where}.`)
+  }
+
+  // Swap ref with its neighbour; false when missing or already at the edge
+  // (boundary moves are no-ops: callers fail through apply(), which never
+  // saves, so the file is untouched).
+  const moveInList = (list: string[], ref: string, dir: -1 | 1): boolean => {
+    const at = list.indexOf(ref)
+    const to = at + dir
+    if (at < 0 || to < 0 || to >= list.length) return false
+    ;[list[at], list[to]] = [list[to], list[at]]
+    return true
+  }
+
+  // Footer-action shortcuts for the selected row (ctrl+n/ctrl+p are reserved
+  // by the dialog; alt+up/down are bound host-wide to tab switching, while
+  // ctrl+up/down are unbound). An action does not settle the select promise,
+  // so `start` records the move and clears the dialog; the caller's loop
+  // sees the settled `undefined`, applies the move, and re-shows the list.
+  const moveShortcutActions = (
+    start: (value: string, dir: -1 | 1) => void,
+    upTitle = "Move up",
+    downTitle = "Move down",
+  ) => [
+    { bind: "ctrl+up", title: upTitle, selection: "required" as const, onTrigger: (value: string) => start(value, -1) },
+    { bind: "ctrl+down", title: downTitle, selection: "required" as const, onTrigger: (value: string) => start(value, 1) },
+  ]
+
+  const showTopTier = async (name: string): Promise<void> => {
+    let pendingMove: { ref: string; dir: -1 | 1 } | undefined
+    let currentValue: string | undefined
+    while (true) {
+      const loaded = await loadFresh()
+      if (!loaded) return
+      const tier = loaded.doc.tiers?.[name]
+      if (!tier) return
+      const models: string[] = tier.models ?? []
+      const applyMove = async (ref: string, dir: -1 | 1) => {
+        await apply(loaded, (doc) => {
+          const list: string[] = doc.tiers[name].models ?? []
+          if (!moveInList(list, ref, dir))
+            return fail(`Model ${ref} cannot move ${dir < 0 ? "up" : "down"} in tier "${name}".`)
+          doc.tiers[name].models = list
+          return ok(`Moved ${ref} ${dir < 0 ? "up" : "down"} in tier "${name}".`)
+        })
+      }
+      const sel = await dialog.select({
+        title: `${name} — ${models.length} model(s)${tierInfo(tier)}`,
+        ...(currentValue ? { current: currentValue } : {}),
+        options: [
+          ...models.map((m) => ({ title: m, value: `model:${m}` })),
+          { title: "Add model…", value: "__add_model__" },
+          { title: "Delete tier…", value: "__delete_tier__" },
+        ],
+        actions: moveShortcutActions((value, dir) => {
+          if (!value.startsWith("model:")) return
+          pendingMove = { ref: value.slice("model:".length), dir }
+          dialog.clear()
+        }),
+      })
+      currentValue = undefined
+      if (sel === undefined) {
+        if (!pendingMove) return
+        const { ref, dir } = pendingMove
+        pendingMove = undefined
+        currentValue = `model:${ref}`
+        await applyMove(ref, dir)
+        continue
+      }
+
+      if (sel === "__add_model__") {
+        const ref = await pickModel()
+        if (ref === undefined) continue
+        await apply(loaded, (doc) => {
+          const list: string[] = (doc.tiers[name].models ??= [])
+          return addModelToList(list, ref, `tier "${name}"`)
+        })
+        continue
+      }
+
+      if (sel === "__delete_tier__") {
+        const inheriting: string[] = []
+        const ownList: string[] = []
+        for (const [agentName, agent] of Object.entries<any>(loaded.doc.agents ?? {})) {
+          for (const entry of agent.tiers ?? []) {
+            if ((entry.name?.trim() || "") !== name) continue
+            if (parseModels(entry.models).length > 0) ownList.push(agentName)
+            else inheriting.push(agentName)
+          }
+        }
+        const message =
+          `Delete the top-level tier "${name}"?\n\n` +
+          (inheriting.length
+            ? `These agents inherit this tier's models and will lose them: ${inheriting.join(", ")}. Their tier entry may drop out of the ladder.`
+            : `No agent inherits this tier.`) +
+          (ownList.length
+            ? `\n\nUnaffected (their own models list wins): ${ownList.join(", ")}.`
+            : "")
+        const confirmed = await dialog.confirm({ title: "Delete tier", message })
+        if (!confirmed) continue
+        await apply(loaded, (doc) => {
+          delete doc.tiers[name]
+          return ok(`Deleted tier "${name}".`)
+        })
+        return
+      }
+
+      if (sel.startsWith("model:")) {
+        const ref = sel.slice("model:".length)
+        const message =
+          `Remove ${ref} from tier "${name}"?` +
+          (models.length === 1
+            ? `\n\nThis is the last model — the tier will become inactive until a model is added.`
+            : "")
+        const confirmed = await dialog.confirm({ title: "Remove model", message })
+        if (!confirmed) continue
+        await apply(loaded, (doc) => {
+          const list: string[] = doc.tiers[name].models ?? []
+          const at = list.indexOf(ref)
+          if (at < 0) return fail(`Model ${ref} is no longer in tier "${name}".`)
+          list.splice(at, 1)
+          doc.tiers[name].models = list
+          return ok(`Removed ${ref} from tier "${name}".`)
+        })
+      }
+    }
+  }
+
+  const agentEntryName = (entry: any, index: number): string =>
+    typeof entry?.name === "string" && entry.name.trim() ? entry.name.trim() : `tier${index + 1}`
+
+  const refKeysOf = (list: readonly string[]): Set<string> =>
+    new Set(list.map((m) => (parseRef(m) ? refKey(parseRef(m)!) : m)))
+
+  const showAgentTier = async (agentName: string, index: number): Promise<void> => {
+    let pendingMove: { listKey: "models" | "addModels"; ref: string; dir: -1 | 1 } | undefined
+    let currentValue: string | undefined
+    while (true) {
+      const loaded = await loadFresh()
+      if (!loaded) return
+      const entry = loaded.doc.agents?.[agentName]?.tiers?.[index]
+      if (!entry) return
+      const topName = agentEntryName(entry, index)
+      const topTier = loaded.doc.tiers?.[topName]
+      const own: string[] = entry.models ?? []
+      const hasOwn = parseModels(own).length > 0
+      const skipKeys = refKeysOf(entry.skipModels ?? [])
+      const inherited = (topTier?.models ?? []).filter((m: string) => {
+        const p = parseRef(m)
+        return !skipKeys.has(p ? refKey(p) : m)
+      })
+      const added: string[] = entry.addModels ?? []
+      const skipped: string[] = entry.skipModels ?? []
+      const entryOf = (doc: ConfigDocument) => doc.agents?.[agentName]?.tiers?.[index]
+      const applyMove = async (listKey: "models" | "addModels", ref: string, dir: -1 | 1) => {
+        await apply(loaded, (doc) => {
+          const target = entryOf(doc)
+          if (!target) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+          const list: string[] = target[listKey] ?? []
+          if (!moveInList(list, ref, dir))
+            return fail(
+              `Model ${ref} cannot move ${dir < 0 ? "up" : "down"} (${listKey}) for ${agentName} tier "${topName}".`,
+            )
+          target[listKey] = list
+          return ok(`Moved ${ref} ${dir < 0 ? "up" : "down"} (${listKey}) for ${agentName} tier "${topName}".`)
+        })
+      }
+
+      const sel = await dialog.select({
+        title: hasOwn
+          ? `${agentName} · ${topName} — own models win (${own.length})`
+          : `${agentName} · ${topName} — no own models: inherits top-level tier "${topName}"`,
+        ...(currentValue ? { current: currentValue } : {}),
+        options: [
+          ...own.map((m: string) => ({ title: m, value: `own:${m}`, category: "Own models" })),
+          ...inherited.map((m: string) => ({
+            title: m,
+            value: `inherited:${m}`,
+            category: `Inherited from "${topName}"`,
+          })),
+          ...added.map((m: string) => ({ title: m, value: `added:${m}`, category: "addModels" })),
+          ...skipped.map((m: string) => ({ title: m, value: `skipped:${m}`, category: "skipModels" })),
+          { title: "Add model…", value: "__add_model__" },
+          { title: "Remove this tier from agent…", value: "__remove_agent_tier__" },
+        ],
+        actions: moveShortcutActions((value, dir) => {
+          const [kind, ...restParts] = value.split(":")
+          if (kind !== "own" && kind !== "added") return
+          pendingMove = {
+            listKey: kind === "own" ? "models" : "addModels",
+            ref: restParts.join(":"),
+            dir,
+          }
+          dialog.clear()
+        }),
+      })
+      currentValue = undefined
+      if (sel === undefined) {
+        if (!pendingMove) return
+        const { listKey, ref, dir } = pendingMove
+        pendingMove = undefined
+        currentValue = `${listKey === "models" ? "own" : "added"}:${ref}`
+        await applyMove(listKey, ref, dir)
+        continue
+      }
+
+      if (sel === "__add_model__") {
+        const ref = await pickModel()
+        if (ref === undefined) continue
+        await apply(loaded, (doc) => {
+          const target = entryOf(doc)
+          if (!target) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+          // Schema semantics (resolveTiers): a non-empty own models list
+          // wins outright, so adds go there. With no own list the tier
+          // keeps inheriting and adds go to addModels (appended after
+          // skipModels) — inherited values are never materialized.
+          if (parseModels(target.models).length > 0) {
+            return addModelToList((target.models ??= []), ref, `${agentName}'s own models for "${topName}"`)
+          }
+          const parsed = parseRef(ref)
+          if (!parsed) return fail(`"${ref}" is not a valid model reference (provider/model[#variant]).`)
+          const resolved = refKeysOf(target.addModels ?? [])
+          const targetSkip = refKeysOf(target.skipModels ?? [])
+          for (const m of doc.tiers?.[topName]?.models ?? []) {
+            const p = parseRef(m)
+            if (p && !targetSkip.has(refKey(p))) resolved.add(refKey(p))
+          }
+          if (resolved.has(refKey(parsed))) {
+            return fail(`Model ${ref} is already in this agent tier's resolved list.`)
+          }
+          ;(target.addModels ??= []).push(ref)
+          return ok(`Added ${ref} (addModels) for ${agentName} tier "${topName}".`)
+        })
+        continue
+      }
+
+      if (sel === "__remove_agent_tier__") {
+        const confirmed = await dialog.confirm({
+          title: "Remove tier from agent",
+          message: `Remove tier "${topName}" from agent ${agentName}'s ladder?`,
+        })
+        if (!confirmed) continue
+        await apply(loaded, (doc) => {
+          doc.agents[agentName].tiers.splice(index, 1)
+          return ok(`Removed tier "${topName}" from ${agentName}.`)
+        })
+        return
+      }
+
+      if (typeof sel !== "string") continue
+      const [kind, ...rest] = sel.split(":")
+      const ref = rest.join(":")
+      const removeFrom = (
+        listKey: "models" | "addModels" | "skipModels",
+        confirmTitle: string,
+        confirmMessage: string,
+      ) => async () => {
+        const confirmed = await dialog.confirm({ title: confirmTitle, message: confirmMessage })
+        if (!confirmed) return
+        await apply(loaded, (doc) => {
+          const target = entryOf(doc)
+          if (!target) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+          const list: string[] = target[listKey] ?? []
+          const at = list.indexOf(ref)
+          if (at < 0) return fail(`Model ${ref} is no longer in ${listKey} for this tier.`)
+          list.splice(at, 1)
+          if (list.length === 0) delete target[listKey]
+          else target[listKey] = list
+          return ok(`Removed ${ref} (${listKey}) for ${agentName} tier "${topName}".`)
+        })
+      }
+
+      if (kind === "own") {
+        await removeFrom(
+          "models",
+          "Remove own model",
+          `Remove ${ref} from ${agentName}'s own models for "${topName}"?` +
+            (own.length === 1
+              ? `\n\nThis is the last own model — afterwards this tier inherits the top-level models again.`
+              : ""),
+        )()
+      } else if (kind === "added") {
+        await removeFrom(
+          "addModels",
+          "Remove added model",
+          `Remove ${ref} from ${agentName}'s addModels for "${topName}"?`,
+        )()
+      } else if (kind === "skipped") {
+        await removeFrom(
+          "skipModels",
+          "Stop skipping model",
+          `Stop skipping ${ref} for ${agentName} in tier "${topName}"? It will come back from the inherited list.`,
+        )()
+      } else if (kind === "inherited") {
+        const confirmed = await dialog.confirm({
+          title: "Skip inherited model",
+          message: `Skip ${ref} for ${agentName} in tier "${topName}"? This adds it to skipModels; the top-level tier is unchanged.`,
+        })
+        if (confirmed) {
+          await apply(loaded, (doc) => {
+            const target = entryOf(doc)
+            if (!target) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+            const list: string[] = (target.skipModels ??= [])
+            if (!list.includes(ref)) list.push(ref)
+            return ok(`Skipping ${ref} for ${agentName} tier "${topName}".`)
+          })
+        }
+      }
+    }
+  }
+
+  const showAgent = async (agentName: string): Promise<void> => {
+    let pendingMove: { at: number; dir: -1 | 1 } | undefined
+    let currentValue: string | undefined
+    while (true) {
+      const loaded = await loadFresh()
+      if (!loaded) return
+      const agent = loaded.doc.agents?.[agentName]
+      if (!agent) return
+      const entries: any[] = agent.tiers ?? []
+      const applyTierMove = async (at: number, dir: -1 | 1) => {
+        await apply(loaded, (doc) => {
+          const target = doc.agents?.[agentName]
+          if (!target) return fail(`Agent "${agentName}" no longer exists.`)
+          const tiers: any[] = target.tiers ?? []
+          const to = at + dir
+          if (at < 0 || to < 0 || to >= tiers.length)
+            return fail(`Tier ${at + 1} cannot move ${dir < 0 ? "up" : "down"} for ${agentName}.`)
+          const tierName = agentEntryName(tiers[at], at)
+          ;[tiers[at], tiers[to]] = [tiers[to], tiers[at]]
+          target.tiers = tiers
+          return ok(`Moved tier "${tierName}" ${dir < 0 ? "up" : "down"} for ${agentName}.`)
+        })
+      }
+      const sel = await dialog.select({
+        title: `Agent: ${agentName}`,
+        ...(currentValue ? { current: currentValue } : {}),
+        options: [
+          ...entries.map((entry, i) => {
+            const name = agentEntryName(entry, i)
+            const ownCount = parseModels(entry?.models).length
+            return {
+              title: ownCount > 0 ? `${name} — own models: ${ownCount}` : `${name} — inherits top-level`,
+              value: `agentTier:${i}`,
+            }
+          }),
+          { title: "Add tier reference…", value: "__add_agent_tier__" },
+        ],
+        actions: moveShortcutActions(
+          (value, dir) => {
+            if (!value.startsWith("agentTier:")) return
+            pendingMove = { at: Number(value.slice("agentTier:".length)), dir }
+            dialog.clear()
+          },
+          "Move tier up",
+          "Move tier down",
+        ),
+      })
+      currentValue = undefined
+      if (sel === undefined) {
+        if (!pendingMove) return
+        const { at, dir } = pendingMove
+        pendingMove = undefined
+        if (at + dir >= 0 && at + dir < entries.length) currentValue = `agentTier:${at + dir}`
+        await applyTierMove(at, dir)
+        continue
+      }
+
+      if (sel === "__add_agent_tier__") {
+        const inLadder = new Set(entries.map((e, i) => agentEntryName(e, i)))
+        const candidates = Object.keys(loaded.doc.tiers ?? {}).filter((n) => !inLadder.has(n.trim()))
+        if (!candidates.length) {
+          toast.show({ message: `No top-level tiers left to add to ${agentName}.`, variant: "warning" })
+          continue
+        }
+        const picked = await dialog.select({
+          title: `Add tier to ${agentName}`,
+          options: candidates.map((n) => ({ title: n, value: n })),
+        })
+        if (picked === undefined) continue
+        await apply(loaded, (doc) => {
+          const target = doc.agents[agentName]
+          ;(target.tiers ??= []).push({ name: picked })
+          return ok(`Added tier "${picked}" to ${agentName}.`)
+        })
+        continue
+      }
+
+      if (sel.startsWith("agentTier:")) {
+        await showAgentTier(agentName, Number(sel.slice("agentTier:".length)))
+      }
+    }
+  }
+
+  const showAgents = async (): Promise<void> => {
+    while (true) {
+      const loaded = await loadFresh()
+      if (!loaded) return
+      const names = Object.keys(loaded.doc.agents ?? {})
+      if (!names.length) {
+        toast.show({ message: "No agents configured in agent-model-pool.json.", variant: "warning" })
+        return
+      }
+      const sel = await dialog.select({
+        title: "Agents",
+        options: names.map((n) => ({ title: n, value: `agent:${n}` })),
+      })
+      if (sel === undefined) return
+      if (sel.startsWith("agent:")) await showAgent(sel.slice("agent:".length))
+    }
+  }
+
+  const showMain = async (): Promise<void> => {
+    while (true) {
+      const loaded = await loadFresh()
+      if (!loaded) return
+      const tiers = loaded.doc.tiers ?? {}
+      const sel = await dialog.select({
+        title: "Model pool tiers",
+        options: [
+          ...Object.entries<any>(tiers).map(([name, tier]) => ({
+            title: `${name} — ${(tier.models ?? []).length} model(s)${tierInfo(tier)}`,
+            value: `tier:${name}`,
+          })),
+          { title: "Add tier…", value: "__add_tier__" },
+          { title: "Agents…", value: "__agents__" },
+        ],
+      })
+      if (sel === undefined) return
+
+      if (sel === "__add_tier__") {
+        const entered = await dialog.prompt({ title: "New tier", description: "Tier name:", placeholder: "e.g. cheap" })
+        if (entered === undefined) continue
+        const name = entered.trim()
+        if (!name) {
+          toast.show({ message: "Tier name must not be empty.", variant: "error" })
+          continue
+        }
+        if (Object.keys(tiers).some((n) => n.trim() === name)) {
+          toast.show({ message: `A tier named "${name}" already exists.`, variant: "error" })
+          continue
+        }
+        await apply(loaded, (doc) => {
+          ;(doc.tiers ??= {})[name] = { models: [] }
+          return ok(`Added tier "${name}". Add models to it from the tier view.`)
+        })
+        continue
+      }
+
+      if (sel === "__agents__") {
+        await showAgents()
+        continue
+      }
+      if (sel.startsWith("tier:")) await showTopTier(sel.slice("tier:".length))
+    }
+  }
+
+  try {
+    await showMain()
+  } catch (error) {
+    // Direct fs (or a dialog) failing at runtime must surface, not crash.
+    await dialog.alert({ title: "Model pool", message: `Editor failed: ${errText(error)}` }).catch(() => {})
+  }
+}
+
+export default define({
+  id: "agent-model-pool",
+  setup(ctx) {
+    ctx.keymap.layer(() => ({
+      mode: "global",
+      commands: [
+        {
+          id: "model-pool",
+          title: "Model pool editor",
+          description: "Edit agent-model-pool tiers and per-agent models",
+          palette: true,
+          slash: { name: "model-pool" },
+          bind: false,
+          run: async () => {
+            await runModelPoolEditor(
+              ctx as unknown as TuiContextLike,
+              fileStore(configFilePath()),
+            )
+          },
+        },
+      ],
+    }))
+    // Model-switch toasts from the server plugin (see toast-rpc.ts). A
+    // missing rpc API must never break the editor registration above.
+    try {
+      return ctx.client?.rpc(SwitchToast).events.on("switch", (event) => {
+        const data = event.data as {
+          title?: string
+          message?: string
+          variant?: string
+          duration?: number
+          sessionID?: string
+        }
+        if (!data?.message) return
+        const variants = ["info", "success", "warning", "error"] as const
+        ctx.ui.toast.show({
+          title: data.title,
+          message: data.message,
+          variant: variants.includes(data.variant as (typeof variants)[number])
+            ? (data.variant as (typeof variants)[number])
+            : undefined,
+          duration: data.duration,
+          sessionID: data.sessionID,
+        })
+      })
+    } catch {
+      return undefined
+    }
+  },
+})
