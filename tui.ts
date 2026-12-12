@@ -48,6 +48,7 @@ export interface TuiContextLike {
         title: string
         description?: string
         placeholder?: string
+        value?: string
       }) => Promise<string | undefined>
       confirm: (options: { title: string; message: string }) => Promise<boolean | undefined>
       alert: (options: { title: string; message: string }) => Promise<void>
@@ -197,6 +198,76 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
     { bind: "ctrl+down", title: downTitle, selection: "required" as const, onTrigger: (value: string) => start(value, 1) },
   ]
 
+  // Common tier properties editable in both tier dialogs. Display mirrors
+  // pool.resolveTiers: an own (stored) value wins; otherwise the inherited
+  // top-level value (per-agent only), else the runtime default
+  // (startFrom=random, cooldownSeconds=none, disabled=false).
+  type TierPropField = "startFrom" | "cooldownSeconds" | "disabled"
+  const tierPropLabel = (field: TierPropField, stored: any, inherited: any): string => {
+    const hasOwn = stored?.[field] !== undefined
+    const hasInh = inherited?.[field] !== undefined
+    const raw = hasOwn ? stored[field] : inherited?.[field]
+    const shown =
+      raw !== undefined ? String(raw) : field === "cooldownSeconds" ? "none" : field === "disabled" ? "false" : "random"
+    const suffix = hasOwn ? "" : hasInh ? " (inherited)" : " (default)"
+    return `${field}: ${shown}${suffix}`
+  }
+
+  const editTierProp = async (
+    field: TierPropField,
+    stored: any,
+    inherited: any,
+    clearLabel: string,
+    save: (value: string | number | boolean | undefined) => Promise<void>,
+  ): Promise<void> => {
+    const options: { title: string; value: string }[] =
+      field === "cooldownSeconds"
+        ? [{ title: "Set value…", value: "__set__" }]
+        : field === "startFrom"
+          ? [
+              { title: "random", value: "random" },
+              { title: "first", value: "first" },
+            ]
+          : [
+              { title: "false", value: "false" },
+              { title: "true", value: "true" },
+            ]
+    if (stored?.[field] !== undefined) options.push({ title: clearLabel, value: "__clear__" })
+    const sel = await dialog.select({ title: field, options })
+    if (sel === undefined) return
+    if (sel === "__clear__") {
+      await save(undefined)
+      return
+    }
+    if (field === "cooldownSeconds") {
+      const current = stored?.cooldownSeconds !== undefined ? stored.cooldownSeconds : inherited?.cooldownSeconds
+      const text = await dialog.prompt({
+        title: "cooldownSeconds",
+        description:
+          current !== undefined
+            ? `Current effective value: ${current}. Enter seconds (>= 0); 0 means no probe-back.`
+            : "Enter seconds (>= 0); 0 means no probe-back.",
+        placeholder: "e.g. 300",
+        ...(current !== undefined ? { value: String(current) } : {}),
+      })
+      if (text === undefined) return
+      const trimmed = text.trim()
+      const n = trimmed === "" ? NaN : Number(trimmed)
+      // validateConfig does not check cooldownSeconds and the runtime only
+      // warns/ignores invalid values, so reject here before any save.
+      if (!Number.isFinite(n) || n < 0) {
+        await dialog.alert({
+          title: "Model pool",
+          message: `"${text}" is not a valid cooldownSeconds value. Enter a finite number >= 0 (seconds).`,
+        })
+        return
+      }
+      await save(n)
+      return
+    }
+    await save(field === "disabled" ? sel === "true" : sel)
+  }
+
   const showTopTier = async (name: string): Promise<void> => {
     let pendingMove: { ref: string; dir: -1 | 1 } | undefined
     let currentValue: string | undefined
@@ -215,11 +286,25 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           return ok(`Moved ${ref} ${dir < 0 ? "up" : "down"} in tier "${name}".`)
         })
       }
+      const saveProp = async (field: TierPropField, value: string | number | boolean | undefined) => {
+        await apply(loaded, (doc) => {
+          const t = doc.tiers?.[name]
+          if (!t) return fail(`Tier "${name}" no longer exists.`)
+          if (value === undefined) delete (t as any)[field]
+          else (t as any)[field] = value
+          return ok(
+            value === undefined ? `Cleared ${field} on tier "${name}".` : `Set ${field} to ${value} on tier "${name}".`,
+          )
+        })
+      }
       const sel = await dialog.select({
         title: `${name} — ${models.length} model(s)${tierInfo(tier)}`,
         ...(currentValue ? { current: currentValue } : {}),
         options: [
           ...models.map((m) => ({ title: m, value: `model:${m}` })),
+          { title: tierPropLabel("startFrom", tier, undefined), value: "prop:startFrom" },
+          { title: tierPropLabel("cooldownSeconds", tier, undefined), value: "prop:cooldownSeconds" },
+          { title: tierPropLabel("disabled", tier, undefined), value: "prop:disabled" },
           { title: "Add model…", value: "__add_model__" },
           { title: "Delete tier…", value: "__delete_tier__" },
         ],
@@ -274,6 +359,12 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           return ok(`Deleted tier "${name}".`)
         })
         return
+      }
+
+      if (sel.startsWith("prop:")) {
+        const field = sel.slice("prop:".length) as TierPropField
+        await editTierProp(field, tier, undefined, "Clear (use default)", (v) => saveProp(field, v))
+        continue
       }
 
       if (sel.startsWith("model:")) {
@@ -336,6 +427,19 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           return ok(`Moved ${ref} ${dir < 0 ? "up" : "down"} (${listKey}) for ${agentName} tier "${topName}".`)
         })
       }
+      const saveProp = async (field: TierPropField, value: string | number | boolean | undefined) => {
+        await apply(loaded, (doc) => {
+          const t = entryOf(doc)
+          if (!t) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+          if (value === undefined) delete (t as any)[field]
+          else (t as any)[field] = value
+          return ok(
+            value === undefined
+              ? `Cleared ${field} for ${agentName} tier "${topName}".`
+              : `Set ${field} to ${value} for ${agentName} tier "${topName}".`,
+          )
+        })
+      }
 
       const sel = await dialog.select({
         title: hasOwn
@@ -351,6 +455,9 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           })),
           ...added.map((m: string) => ({ title: m, value: `added:${m}`, category: "addModels" })),
           ...skipped.map((m: string) => ({ title: m, value: `skipped:${m}`, category: "skipModels" })),
+          { title: tierPropLabel("startFrom", entry, topTier), value: "prop:startFrom" },
+          { title: tierPropLabel("cooldownSeconds", entry, topTier), value: "prop:cooldownSeconds" },
+          { title: tierPropLabel("disabled", entry, topTier), value: "prop:disabled" },
           { title: "Add model…", value: "__add_model__" },
           { title: "Remove this tier from agent…", value: "__remove_agent_tier__" },
         ],
@@ -416,6 +523,12 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           return ok(`Removed tier "${topName}" from ${agentName}.`)
         })
         return
+      }
+
+      if (typeof sel === "string" && sel.startsWith("prop:")) {
+        const field = sel.slice("prop:".length) as TierPropField
+        await editTierProp(field, entry, topTier, `Clear (inherit from "${topName}")`, (v) => saveProp(field, v))
+        continue
       }
 
       if (typeof sel !== "string") continue

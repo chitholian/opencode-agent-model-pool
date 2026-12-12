@@ -237,8 +237,8 @@ when that variable is set). It edits top-level tiers and per-agent
 configuration:
 
 - **Top-level tiers**: add/delete tiers, add/remove/reorder models (a searchable
-  picker over the live model list). `startFrom` / `cooldownSeconds` are shown
-  but hand-edited (they live-reload, see below).
+  picker over the live model list), and edit `startFrom`, `cooldownSeconds`,
+  and `disabled` (all three also editable per-agent, see below).
 - **Agents**: pick an agent, then one of its ladder tiers. An agent tier with
   its own `models` list edits that list; a tier with no own list keeps
   inheriting — adds go to `addModels`, removals record `skipModels` — so
@@ -252,6 +252,16 @@ on the selected row), and applies to stored ordered lists only: top-level
 `models`, per-agent own `models`, `addModels`, and an agent's tier ladder
 (`agents[x].tiers[]`). Inherited models are never reorderable (that would
 copy the inherited list into the agent tier), and `skipModels` has no order.
+
+Tier properties (`startFrom`, `cooldownSeconds`, `disabled`) are editable in
+both the top-level tier dialog and the per-agent tier dialog. Rows show the
+stored value, or the effective inherited/default value labelled as such
+(`startFrom: random (inherited)`, `cooldownSeconds: none (default)`).
+Setting writes an own key on that tier (per-agent values override the
+top-level tier's, including an explicit `cooldownSeconds: 0`); Clear deletes
+the key, restoring inheritance (per-agent) or the default (top-level).
+`cooldownSeconds` accepts any finite number ≥ 0 and is validated in the
+editor before saving.
 
 Every action **saves immediately** (no staging): the document is validated
 before anything is written, a rotating backup of the previous file is kept

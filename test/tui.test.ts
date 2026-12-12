@@ -583,3 +583,180 @@ describe("failure surfacing", () => {
     expect(h.calls.alerts[0].message).toContain("fs blocked")
   })
 })
+
+describe("tier property editing (startFrom/cooldownSeconds/disabled)", () => {
+  const optTitle = (h: any, value: string, last = false) => {
+    const ds = h.calls.selects.filter((s: any) => s.options?.some((o: any) => o.value === value))
+    const d = last ? ds[ds.length - 1] : ds[0]
+    return d?.options.find((o: any) => o.value === value)?.title
+  }
+  // main → agents → agent:build → agentTier:0
+  const toAgentTier = (h: any) => h.selectQ.push("__agents__", "agent:build", "agentTier:0")
+
+  test("top-level: property rows show stored values and defaults", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"], startFrom: "first", cooldownSeconds: 300 } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(optTitle(h, "prop:startFrom")).toBe("startFrom: first")
+    expect(optTitle(h, "prop:cooldownSeconds")).toBe("cooldownSeconds: 300")
+    expect(optTitle(h, "prop:disabled")).toBe("disabled: false (default)")
+  })
+
+  test("top-level: set startFrom=first persists and toasts field+value", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "prop:startFrom", "first", undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().tiers.free.startFrom).toBe("first")
+    expect(h.calls.toasts.some((t: any) => t.variant === "success" && t.message.includes("startFrom"))).toBe(true)
+  })
+
+  test("top-level: clear startFrom removes the key", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"], startFrom: "first" } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "prop:startFrom", "__clear__", undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect("startFrom" in readDoc().tiers.free).toBe(false)
+  })
+
+  test("top-level: startFrom sub-dialog has no Clear when key absent; cancel is a no-op", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, agents: {} })
+    const before = readText()
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "prop:startFrom", undefined, undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    const sub = h.calls.selects.find((s: any) => s.title === "startFrom")
+    expect(sub.options.map((o: any) => o.value)).toEqual(["random", "first"])
+    expect(readText()).toBe(before)
+  })
+
+  test("top-level: set cooldownSeconds=120 persists via prompt", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "prop:cooldownSeconds", "__set__", undefined, undefined)
+    h.promptQ.push("120")
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().tiers.free.cooldownSeconds).toBe(120)
+    expect(h.calls.prompts[0].title).toBe("cooldownSeconds")
+  })
+
+  test("top-level: cooldownSeconds 0 is a valid explicit value", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "prop:cooldownSeconds", "__set__", undefined, undefined)
+    h.promptQ.push("0")
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().tiers.free.cooldownSeconds).toBe(0)
+    expect("cooldownSeconds" in readDoc().tiers.free).toBe(true)
+  })
+
+  test("top-level: clear cooldownSeconds removes the key", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"], cooldownSeconds: 300 } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "prop:cooldownSeconds", "__clear__", undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect("cooldownSeconds" in readDoc().tiers.free).toBe(false)
+  })
+
+  test("invalid cooldown prompts alert, no save, file byte-identical", async () => {
+    for (const bad of ["abc", "-1", "", "Infinity", "1e999"]) {
+      writeDoc({ tiers: { free: { models: ["a/x"] } }, agents: {} })
+      const before = readText()
+      const h = makeCtx()
+      h.selectQ.push("tier:free", "prop:cooldownSeconds", "__set__", undefined, undefined)
+      h.promptQ.push(bad)
+      await runModelPoolEditor(h.ctx, store())
+      expect(readText()).toBe(before)
+      expect(h.calls.alerts.some((a: any) => a.message.includes("cooldownSeconds"))).toBe(true)
+    }
+  })
+
+  test("cancelled cooldown prompt is a silent no-op", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"], cooldownSeconds: 300 } }, agents: {} })
+    const before = readText()
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "prop:cooldownSeconds", "__set__", undefined, undefined)
+    h.promptQ.push(undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readText()).toBe(before)
+    expect(h.calls.alerts).toHaveLength(0)
+  })
+
+  test("top-level: set disabled=true persists", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "prop:disabled", "true", undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().tiers.free.disabled).toBe(true)
+    expect(h.calls.toasts.some((t: any) => t.variant === "success" && t.message.includes("disabled"))).toBe(true)
+  })
+
+  test("per-agent: absent own keys show inherited/default labels", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"], startFrom: "random", cooldownSeconds: 300 } },
+      agents: { build: { tiers: [{ name: "free" }] } },
+    })
+    const h = makeCtx()
+    toAgentTier(h)
+    h.selectQ.push(undefined, undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(optTitle(h, "prop:startFrom")).toBe("startFrom: random (inherited)")
+    expect(optTitle(h, "prop:cooldownSeconds")).toBe("cooldownSeconds: 300 (inherited)")
+    expect(optTitle(h, "prop:disabled")).toBe("disabled: false (default)")
+  })
+
+  test("per-agent: set startFrom writes OWN key overriding inherited", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"], startFrom: "random" } },
+      agents: { build: { tiers: [{ name: "free" }] } },
+    })
+    const h = makeCtx()
+    toAgentTier(h)
+    h.selectQ.push("prop:startFrom", "first", undefined, undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().agents.build.tiers[0].startFrom).toBe("first")
+    expect(readDoc().tiers.free.startFrom).toBe("random")
+  })
+
+  test("per-agent: cooldownSeconds 0 persists as own 0 (prompt prefilled with inherited)", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"], cooldownSeconds: 300 } },
+      agents: { build: { tiers: [{ name: "free" }] } },
+    })
+    const h = makeCtx()
+    toAgentTier(h)
+    h.selectQ.push("prop:cooldownSeconds", "__set__", undefined, undefined, undefined)
+    h.promptQ.push("0")
+    await runModelPoolEditor(h.ctx, store())
+    const entry = readDoc().agents.build.tiers[0]
+    expect(entry.cooldownSeconds).toBe(0)
+    expect("cooldownSeconds" in entry).toBe(true)
+    expect(h.calls.prompts[0].value).toBe("300")
+  })
+
+  test("per-agent: clear cooldownSeconds deletes own key, inherited label returns", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"], cooldownSeconds: 300 } },
+      agents: { build: { tiers: [{ name: "free", cooldownSeconds: 5 }] } },
+    })
+    const h = makeCtx()
+    toAgentTier(h)
+    h.selectQ.push("prop:cooldownSeconds", "__clear__", undefined, undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect("cooldownSeconds" in readDoc().agents.build.tiers[0]).toBe(false)
+    expect(optTitle(h, "prop:cooldownSeconds", true)).toBe("cooldownSeconds: 300 (inherited)")
+  })
+
+  test("per-agent: set disabled=true writes own key", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"] } },
+      agents: { build: { tiers: [{ name: "free" }] } },
+    })
+    const h = makeCtx()
+    toAgentTier(h)
+    h.selectQ.push("prop:disabled", "true", undefined, undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().agents.build.tiers[0].disabled).toBe(true)
+  })
+})
