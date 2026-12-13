@@ -250,6 +250,27 @@ describe("per-agent editing", () => {
     expect(readDoc().agents.build.tiers[0].models).toBeUndefined()
   })
 
+  test("string tier entry: editing a prop converts it to a {name} object first", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"] } },
+      agents: { build: { tiers: ["free"] } },
+    })
+    const h = makeCtx()
+    h.selectQ.push(
+      "__agents__",
+      "agent:build",
+      "agentTier:0",
+      "prop:startFrom",
+      "first",
+      undefined, // agent tier view → back
+      undefined, // agent view → back
+      undefined, // agents menu → back
+      undefined, // main → exit
+    )
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().agents.build.tiers[0]).toEqual({ name: "free", startFrom: "first" })
+  })
+
   test("add tier reference appends a bare {name} entry to the agent ladder", async () => {
     writeDoc({
       tiers: { free: { models: ["a/x"] }, paid: { models: ["b/z"] } },

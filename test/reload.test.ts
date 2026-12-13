@@ -136,6 +136,38 @@ describe("config hot-reload (index wiring)", () => {
     }
   }, 20000)
 
+  test("creating/editing a .jsonc config (comments + trailing commas) hot-reloads and wins over .json", async () => {
+    const h = makeHarness()
+    h.writeConfig(["a/x", "a/y"])
+    const jsonc = join(dir, "opencode", "agent-model-pool.jsonc")
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      expect(await h.createdSwitch("s1")).toEqual({ providerID: "a", id: "x" })
+
+      // .jsonc appears next to .json: it takes precedence, and JSONC syntax parses.
+      writeFileSync(
+        jsonc,
+        `// tiers
+{
+  "agents": {
+    "agent1": { "tiers": [{ "name": "t1", "startFrom": "first", "models": ["a/z", "a/y",], },], },
+  },
+}
+`,
+      )
+
+      let reloaded = false
+      for (let i = 0; i < 40 && !reloaded; i++) {
+        const attempt = h.createdSwitch(`probe${i}`).catch(() => undefined)
+        const model = await Promise.race([attempt, sleep(250).then(() => undefined)])
+        reloaded = model?.id === "z"
+      }
+      expect(reloaded).toBe(true)
+    } finally {
+      await dispose()
+    }
+  }, 20000)
+
   test("corrupt config file keeps the last-good options", async () => {
     const h = makeHarness()
     h.writeConfig(["a/x", "a/y"])

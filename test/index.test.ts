@@ -265,6 +265,139 @@ describe("session.execution.failed (index wiring)", () => {
   })
 })
 
+describe("random tier failure handling", () => {
+  const model = (providerID: string, id: string) => ({ providerID, id, enabled: true, type: "chat" })
+  const stubRandom = (values: number[]) => {
+    const original = Math.random
+    let i = 0
+    Math.random = () => (i < values.length ? values[i++] : 0.99)
+    return () => {
+      Math.random = original
+    }
+  }
+  const retryCurrent = async (h: any, sessionID: string) => {
+    const event: any = {
+      sessionID,
+      model: h.switches.at(-1).model,
+      error: { type: "provider.internal", status: 500, message: "boom" },
+    }
+    await h.hooks.get("retry")(event)
+    return event
+  }
+  const switchIds = (h: any, sessionID: string) =>
+    h.switches.filter((s: any) => s.sessionID === sessionID).map((s: any) => `${s.model.providerID}/${s.model.id}`)
+  const customHarness = (tiers: any[], models: any[]) => {
+    const h = makeHarness()
+    h.ctx.options.agents.agent1.tiers = tiers
+    h.ctx.model.list = async () => models
+    return h
+  }
+  const fourRandom = [
+    { name: "t1", startFrom: "random", models: ["a/x", "a/y", "a/z", "a/w"] },
+    { name: "t2", startFrom: "first", models: ["b/q"] },
+  ]
+  const fourModels = [model("a", "x"), model("a", "y"), model("a", "z"), model("a", "w"), model("b", "q")]
+
+  test("re-picks randomly from remaining models, never a consecutively failed one", async () => {
+    const h = customHarness(fourRandom, fourModels)
+    const restore = stubRandom([0.99, 0.99, 0.99, 0, 0.99, 0.99])
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("srand")
+      // Identity shuffle picks a/x first; its sequential successor is a/y.
+      expect(switchIds(h, "srand")).toEqual(["a/x"])
+      await retryCurrent(h, "srand")
+      // Remaining [a/y,a/z,a/w] shuffled by [0, 0.99] heads a/w, not a/y.
+      expect(h.switches.at(-1).model).toEqual({ providerID: "a", id: "w" })
+      await retryCurrent(h, "srand")
+      expect(h.switches.at(-1).model).toEqual({ providerID: "a", id: "y" })
+      await retryCurrent(h, "srand")
+      expect(h.switches.at(-1).model).toEqual({ providerID: "a", id: "z" })
+      expect(new Set(switchIds(h, "srand")).size).toBe(switchIds(h, "srand").length)
+    } finally {
+      restore()
+      await dispose()
+    }
+  })
+
+  test("advances to the next tier when every random-tier model has failed", async () => {
+    const h = customHarness(
+      [
+        { name: "t1", startFrom: "random", models: ["a/x", "a/y"] },
+        { name: "t2", startFrom: "first", models: ["b/q"] },
+      ],
+      [model("a", "x"), model("a", "y"), model("b", "q")],
+    )
+    const restore = stubRandom([0.99])
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("srandall")
+      await retryCurrent(h, "srandall")
+      expect(h.switches.at(-1).model).toEqual({ providerID: "a", id: "y" })
+      const event = await retryCurrent(h, "srandall")
+      expect(event.decision).toEqual({ retry: true, delay: 0 })
+      expect(switchIds(h, "srandall")).toEqual(["a/x", "a/y", "b/q"])
+    } finally {
+      restore()
+      await dispose()
+    }
+  })
+
+  test("a success resets the skip set: previously failed models are eligible again", async () => {
+    const h = customHarness(fourRandom, fourModels)
+    const restore = stubRandom([0.99, 0.99, 0.99, 0, 0.99, 0.99, 0.99, 0.99])
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("srandreset")
+      await retryCurrent(h, "srandreset") // a/x fails -> a/w
+      await retryCurrent(h, "srandreset") // a/w fails -> a/y
+      expect(switchIds(h, "srandreset")).toEqual(["a/x", "a/w", "a/y"])
+      h.push({ type: "session.execution.succeeded", data: { sessionID: "srandreset" } })
+      await sleep(80)
+      await retryCurrent(h, "srandreset") // a/y fails after success
+      // Full pool minus a/y, identity shuffle heads a/x (failed earlier in
+      // the now-ended episode); without a reset only a/z would remain.
+      expect(h.switches.at(-1).model).toEqual({ providerID: "a", id: "x" })
+    } finally {
+      restore()
+      await dispose()
+    }
+  })
+
+  test("startFrom first stays sequential, including wrap-around", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("sfirst")
+      await retryCurrent(h, "sfirst")
+      await retryCurrent(h, "sfirst")
+      await retryCurrent(h, "sfirst")
+      expect(switchIds(h, "sfirst")).toEqual(["a/x", "a/y", "b/z", "a/x"])
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("single-model random tier failure goes straight to the next tier", async () => {
+    const h = customHarness(
+      [
+        { name: "t1", startFrom: "random", models: ["a/x"] },
+        { name: "t2", startFrom: "first", models: ["b/q"] },
+      ],
+      [model("a", "x"), model("b", "q")],
+    )
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("srandone")
+      const event = await retryCurrent(h, "srandone")
+      expect(event.decision).toEqual({ retry: true, delay: 0 })
+      expect(switchIds(h, "srandone")).toEqual(["a/x", "b/q"])
+    } finally {
+      await dispose()
+    }
+  })
+})
+
 describe("model-switch toast RPC (index wiring)", () => {
   test("registers the switch contract and emits once on a retry switch, not on the initial pick", async () => {
     const h = makeHarness()

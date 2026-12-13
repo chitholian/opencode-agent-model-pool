@@ -1,14 +1,21 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+import { parse, printParseErrorCode, type ParseError } from "jsonc-parser"
 import { parseRef, refKey } from "./pool"
 
 // Shared XDG path logic (index.ts used to own these constants).
 export const configHome = (env: NodeJS.ProcessEnv = process.env): string =>
   env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, "opencode") : join(homedir(), ".config", "opencode")
 
-export const configFilePath = (env: NodeJS.ProcessEnv = process.env): string =>
-  join(configHome(env), "agent-model-pool.json")
+// Discovery: agent-model-pool.jsonc wins when present; otherwise the
+// long-standing .json path (also the default when neither file exists, so
+// a first save still creates .json). Every caller goes through here, so
+// reload and the TUI editor automatically read/write the loaded file.
+export const configFilePath = (env: NodeJS.ProcessEnv = process.env): string => {
+  const jsonc = join(configHome(env), "agent-model-pool.jsonc")
+  return existsSync(jsonc) ? jsonc : join(configHome(env), "agent-model-pool.json")
+}
 
 // Documents are round-tripped as parsed objects so unknown fields survive
 // edits; never rebuild a config from scratch.
@@ -84,11 +91,18 @@ export const validateConfig = (doc: unknown): string[] => {
         }
         const names = new Set<string>()
         agent.tiers.forEach((tier, index) => {
-          validateTierObject(errors, tier, `agents.${agentName}.tiers[${index}]`)
+          // A string entry is shorthand for { name: tier }.
+          if (typeof tier === "string") {
+            if (!tier.trim()) errors.push(`agents.${agentName}.tiers[${index}] has an empty tier name`)
+          } else {
+            validateTierObject(errors, tier, `agents.${agentName}.tiers[${index}]`)
+          }
           const name =
-            isRecord(tier) && typeof tier.name === "string" && tier.name.trim()
-              ? tier.name.trim()
-              : `tier${index + 1}`
+            typeof tier === "string" && tier.trim()
+              ? tier.trim()
+              : isRecord(tier) && typeof tier.name === "string" && tier.name.trim()
+                ? tier.name.trim()
+                : `tier${index + 1}`
           if (names.has(name)) errors.push(`duplicate tier name "${name}" for agent "${agentName}"`)
           names.add(name)
         })
@@ -111,11 +125,13 @@ export const loadConfig = (path: string): LoadedConfig => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { doc: {}, text: "" }
     throw error
   }
-  let doc: unknown
-  try {
-    doc = JSON.parse(text)
-  } catch (error) {
-    throw new ConfigError(`invalid JSON in ${path}: ${error instanceof Error ? error.message : String(error)}`)
+  // jsonc-parser never throws and returns partial values, so discard the
+  // result whenever it reports errors.
+  const errors: ParseError[] = []
+  const doc: unknown = parse(text, errors, { allowTrailingComma: true })
+  if (errors.length) {
+    const detail = errors.map((e) => `${printParseErrorCode(e.error)} at offset ${e.offset}`).join("; ")
+    throw new ConfigError(`invalid JSON in ${path}: ${detail}`)
   }
   if (!isRecord(doc)) throw new ConfigError(`config root in ${path} must be a JSON object`)
   return { doc: doc as ConfigDocument, text }

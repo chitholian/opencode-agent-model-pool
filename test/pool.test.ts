@@ -11,6 +11,7 @@ import {
   modelRef,
   parseModels,
   parseRef,
+  randomRemainingCandidates,
   refKey,
   resolveTiers,
   sameModel,
@@ -163,6 +164,20 @@ describe("resolveTiers", () => {
     expect(tiers[0].models.map((ref) => ref.id)).toEqual(["y", "z"])
   })
 
+  test("string entry is shorthand for {name} and inherits the top-level tier", () => {
+    const top = { free: { startFrom: "first" as const, cooldownSeconds: 120, models: ["a/x", "b/y"] } }
+    expect(resolveTiers({ tiers: ["free"] }, top)).toEqual(resolveTiers({ tiers: [{ name: "free" }] }, top))
+    // lenient runtime: an empty string falls back to tier${index+1} like an unnamed object
+    expect(resolveTiers({ tiers: [""] }, { tier1: { models: ["a/x"] } }).map((t) => t.name)).toEqual(["tier1"])
+  })
+
+  test("mixed string and object entries preserve order; unknown string with no own models drops", () => {
+    const tiers = resolveTiers(
+      { tiers: ["free", { name: "paid" }, "missing", { name: "solo", models: ["d/w"] }] },
+      { free: { models: ["a/x"] }, paid: { models: ["b/y"] } },
+    )
+    expect(tiers.map((tier) => tier.name)).toEqual(["free", "paid", "solo"])
+  })
 })
 
 describe("tierCandidates", () => {
@@ -185,6 +200,44 @@ describe("tierCandidates", () => {
     const random = seeded()
     expect(tierCandidates(tier, random)).toEqual(first)
     expect(first.map((ref) => ref.id).sort()).toEqual(["x", "y", "z"])
+  })
+})
+
+describe("randomRemainingCandidates", () => {
+  const [tier] = resolveTiers({
+    tiers: [{ startFrom: "random", models: ["a/x", "b/y", "c/z", "d/w"] }],
+  })
+  const sequence = (values: number[]) => {
+    let i = 0
+    return () => values[i++] ?? 0.99
+  }
+
+  test("draws from the remaining models only, excluding consecutively failed ones", () => {
+    // Remaining [y,z,w] shuffled by [0, 0.99] -> [w,z,y]: the head is a fresh
+    // draw, not the sequential successor of the failed model.
+    const picked = randomRemainingCandidates(tier, [{ providerID: "a", id: "x" }], sequence([0, 0.99]))
+    expect(picked.map((ref) => ref.id)).toEqual(["w", "z", "y"])
+  })
+
+  test("never returns a failed model, and is empty when all have failed", () => {
+    const failed = [
+      { providerID: "a", id: "x" },
+      { providerID: "b", id: "y" },
+    ]
+    const picked = randomRemainingCandidates(tier, failed, sequence([0.99]))
+    expect(picked.map((ref) => ref.id)).toEqual(["z", "w"])
+    expect(
+      randomRemainingCandidates(tier, [...failed, { providerID: "c", id: "z" }, { providerID: "d", id: "w" }]),
+    ).toEqual([])
+  })
+
+  test("matches failed models variant-tolerantly and keeps single remaining model", () => {
+    const failed = [
+      { providerID: "a", id: "x", variant: "high" },
+      { providerID: "b", id: "y" },
+      { providerID: "c", id: "z" },
+    ]
+    expect(randomRemainingCandidates(tier, failed).map((ref) => ref.id)).toEqual(["w"])
   })
 })
 

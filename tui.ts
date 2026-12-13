@@ -339,8 +339,9 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         const ownList: string[] = []
         for (const [agentName, agent] of Object.entries<any>(loaded.doc.agents ?? {})) {
           for (const entry of agent.tiers ?? []) {
-            if ((entry.name?.trim() || "") !== name) continue
-            if (parseModels(entry.models).length > 0) ownList.push(agentName)
+            const entryName = typeof entry === "string" ? entry.trim() : entry.name?.trim() || ""
+            if (entryName !== name) continue
+            if (typeof entry !== "string" && parseModels(entry.models).length > 0) ownList.push(agentName)
             else inheriting.push(agentName)
           }
         }
@@ -389,7 +390,11 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
   }
 
   const agentEntryName = (entry: any, index: number): string =>
-    typeof entry?.name === "string" && entry.name.trim() ? entry.name.trim() : `tier${index + 1}`
+    typeof entry === "string" && entry.trim()
+      ? entry.trim()
+      : typeof entry?.name === "string" && entry.name.trim()
+        ? entry.name.trim()
+        : `tier${index + 1}`
 
   const refKeysOf = (list: readonly string[]): Set<string> =>
     new Set(list.map((m) => (parseRef(m) ? refKey(parseRef(m)!) : m)))
@@ -413,7 +418,14 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       })
       const added: string[] = entry.addModels ?? []
       const skipped: string[] = entry.skipModels ?? []
-      const entryOf = (doc: ConfigDocument) => doc.agents?.[agentName]?.tiers?.[index]
+      // Any write to a string entry materializes it as {name, ...} first, so
+      // props/lists have somewhere to live; display reads use the raw entry.
+      const entryOf = (doc: ConfigDocument) => {
+        const list = doc.agents?.[agentName]?.tiers
+        if (!list || index >= list.length) return undefined
+        if (typeof list[index] === "string") list[index] = { name: list[index] }
+        return list[index]
+      }
       const applyMove = async (listKey: "models" | "addModels", ref: string, dir: -1 | 1) => {
         await apply(loaded, (doc) => {
           const target = entryOf(doc)
@@ -682,7 +694,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       if (!loaded) return
       const names = Object.keys(loaded.doc.agents ?? {})
       if (!names.length) {
-        toast.show({ message: "No agents configured in agent-model-pool.json.", variant: "warning" })
+        toast.show({ message: "No agents configured in agent-model-pool config file.", variant: "warning" })
         return
       }
       const sel = await dialog.select({

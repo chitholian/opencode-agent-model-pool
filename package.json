@@ -46,5 +46,8 @@
   },
   "scripts": {
     "test": "bun test"
+  },
+  "dependencies": {
+    "jsonc-parser": "3.3.1"
   }
 }

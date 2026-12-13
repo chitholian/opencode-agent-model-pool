@@ -53,13 +53,22 @@ git clone https://github.com/chitholian/opencode-agent-model-pool.git \
 
 Plugins under `~/.config/opencode/plugins/` load automatically. Then either
 pass the configuration as plugin `options` (see above) or create the dedicated
-config file `~/.config/opencode/agent-model-pool.json`
-(`$XDG_CONFIG_HOME/opencode/agent-model-pool.json` when that variable is set)
+config file `~/.config/opencode/agent-model-pool.jsonc`
+(`$XDG_CONFIG_HOME/opencode/agent-model-pool.jsonc` when that variable is set)
 and run `opencode reload`.
 
 > Configuration source: non-empty plugin `options` win; otherwise the plugin
-> reads the dedicated `agent-model-pool.json` file. A missing file is fine —
+> reads the dedicated config file. A missing file is fine —
 > the plugin simply does nothing.
+
+The dedicated file may be named `agent-model-pool.jsonc` **or**
+`agent-model-pool.json` — if both exist, **`.jsonc` wins**. Either way it is
+parsed as JSONC: `//` and `/* */` comments and trailing commas are allowed
+(comment-like text inside strings is preserved). Saving from the TUI editor
+writes back to whichever file was loaded (same extension; a first save with
+neither file present creates `.json`), but re-serializes the document, so
+**comments are stripped on save** — don't rely on them surviving an editor
+save. The rotating backup is `<config file>.bak`.
 
 ## Configuration
 
@@ -95,7 +104,7 @@ and run `opencode reload`.
       ]
     },
     "build": {
-      "tiers": [{ "name": "free" }, { "name": "paid" }]
+      "tiers": ["free", { "name": "paid" }]
     }
   }
 }
@@ -147,6 +156,10 @@ An agent tier inherits the top-level tier with the same `name`:
 
 Only tiers listed in an agent's `tiers` array participate — the agent's list
 defines both membership and order.
+
+A plain string entry (e.g. `"free"`) is shorthand for `{ "name": "free" }` —
+it only inherits the matching top-level tier; use the object form for
+per-agent overrides (`models`, `addModels`, `skipModels`, …).
 
 ## Behaviour
 
@@ -231,10 +244,10 @@ you that entry, not the plugin.
 ## TUI editor (`/model-pool`)
 
 Running `/model-pool` in OpenCode (or picking **Model pool editor** from the
-command palette) opens a dialog editor for
-`~/.config/opencode/agent-model-pool.json` (`$XDG_CONFIG_HOME/opencode/…`
-when that variable is set). It edits top-level tiers and per-agent
-configuration:
+command palette) opens a dialog editor for the dedicated config file
+(`agent-model-pool.jsonc` if present, else `agent-model-pool.json`, under
+`~/.config/opencode/` — or `$XDG_CONFIG_HOME/opencode/` when that variable is
+set). It edits top-level tiers and per-agent configuration:
 
 - **Top-level tiers**: add/delete tiers, add/remove/reorder models (a searchable
   picker over the live model list), and edit `startFrom`, `cooldownSeconds`,
@@ -265,8 +278,10 @@ editor before saving.
 
 Every action **saves immediately** (no staging): the document is validated
 before anything is written, a rotating backup of the previous file is kept
-at `agent-model-pool.json.bak`, and the write is atomic (temp file +
-rename). If the file changed on disk since the editor loaded it, the save is
+at `<config file>.bak` (e.g. `agent-model-pool.jsonc.bak`), and the write is
+atomic (temp file + rename), back to the file that was loaded — so saving
+re-serializes it, preserving the extension but stripping any JSONC comments.
+If the file changed on disk since the editor loaded it, the save is
 refused and the file left untouched. Unknown config fields are preserved.
 
 The server plugin watches the config directory and **hot-reloads** on every

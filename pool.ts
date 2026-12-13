@@ -31,7 +31,8 @@ export type ResolvedTier = {
 
 export type AgentConfig = {
   disabled?: boolean
-  tiers?: readonly TierConfig[]
+  // A plain string is shorthand for `{ name: <string> }` (inherits that top-level tier).
+  tiers?: readonly (TierConfig | string)[]
 }
 
 export type PluginOptions = {
@@ -49,6 +50,9 @@ export type Plan = {
   candidates: Ref[]
   cursor: number
   current: Ref
+  // Models that failed consecutively in the current tier's episode;
+  // cleared on success (closeProbe) and on entering another tier.
+  failedInTier: Ref[]
   probing: boolean
   // Failure-episode traversal: tiers are walked circularly starting at
   // cycleStart; cycle 1 is the wrap-around pass (cooldowns ignored).
@@ -111,7 +115,8 @@ export const resolveTiers = (
   topTiers?: Record<string, TierConfig>,
 ): ResolvedTier[] =>
   (agent?.tiers ?? [])
-    .map((tier, index) => {
+    .map((rawTier, index) => {
+      const tier: TierConfig = typeof rawTier === "string" ? { name: rawTier } : rawTier
       const name = tier.name?.trim() || `tier${index + 1}`
       const base = topTiers?.[name]
       const startFrom = tier.startFrom !== undefined ? tier.startFrom : base?.startFrom
@@ -143,6 +148,19 @@ export const tierCandidates = (
   tier: ResolvedTier,
   random: () => number = Math.random,
 ): Ref[] => (tier.startFrom === "random" ? shuffle(tier.models, random) : [...tier.models])
+
+// Random-tier failure re-pick: the tier's models minus the ones that have
+// consecutively failed in this episode, reshuffled so the next pick is a
+// fresh draw without replacement. Empty means the tier is exhausted.
+export const randomRemainingCandidates = (
+  tier: ResolvedTier,
+  failed: readonly Ref[],
+  random: () => number = Math.random,
+): Ref[] =>
+  shuffle(
+    tier.models.filter((ref) => !failed.some((item) => sameModel(ref, item))),
+    random,
+  )
 
 // A cooldown only counts above zero; absent/0/invalid means "never probe back".
 export const tierCooldown = (tier: ResolvedTier | undefined): number | undefined => {

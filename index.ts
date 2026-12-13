@@ -1,6 +1,6 @@
 import { appendFileSync, mkdirSync, watch, type FSWatcher } from "node:fs"
 import { homedir } from "node:os"
-import { basename, dirname, join } from "node:path"
+import { dirname, join } from "node:path"
 import { configFilePath, loadConfig, validateConfig } from "./config-store"
 import { Plugin } from "@opencode/plugin"
 import { SwitchToast } from "./toast-rpc"
@@ -15,6 +15,7 @@ import {
   isZeroOutputStep,
   modelRef,
   orderForRetry,
+  randomRemainingCandidates,
   refKey,
   resolveTiers,
   sameModel,
@@ -128,6 +129,7 @@ export default Plugin.define({
     const warnInvalidOptions = (opts: PluginOptions) => {
       for (const [agentName, agent] of Object.entries(opts.agents ?? {})) {
         for (const [index, tier] of (agent.tiers ?? []).entries()) {
+          if (typeof tier === "string") continue // shorthand for {name}: no own props to warn about
           const name = tier.name?.trim() || `tier${index + 1}`
           const base = opts.tiers?.[name]
           const startFrom = tier.startFrom !== undefined ? tier.startFrom : base?.startFrom
@@ -176,7 +178,9 @@ export default Plugin.define({
       try {
         const file = configFilePath()
         watcher = watch(dirname(file), (_event: unknown, filename: unknown) => {
-          if (filename !== basename(file)) return
+          // Either name can become (or stop being) the discovered file, so
+          // reload on changes to both; configFilePath() picks the winner.
+          if (filename !== "agent-model-pool.json" && filename !== "agent-model-pool.jsonc") return
           if (reloadTimer) clearTimeout(reloadTimer)
           reloadTimer = setTimeout(() => {
             try {
@@ -347,6 +351,7 @@ export default Plugin.define({
             candidates: [current, ...rest],
             cursor: 1,
             current,
+            failedInTier: [],
             probing: false,
             cycleStart: i,
             cycle: 0,
@@ -383,6 +388,7 @@ export default Plugin.define({
           candidates,
           cursor: picked.next,
           current: picked.ref,
+          failedInTier: [],
           probing: probingStart && i === start,
           cycleStart: start,
           cycle: i < start ? 1 : 0,
@@ -503,6 +509,7 @@ export default Plugin.define({
         candidates,
         cursor: picked.next,
         current: picked.ref,
+        failedInTier: [],
         probing,
         cycleStart: target,
         cycle: 0,
@@ -554,6 +561,7 @@ export default Plugin.define({
         candidates: ordered.candidates,
         cursor: ordered.cursor,
         current: failed,
+        failedInTier: [],
         probing,
         cycleStart: tierIndex,
         cycle: 0,
@@ -564,7 +572,9 @@ export default Plugin.define({
     // Advance past plan.current after a failure: next candidate in the tier,
     // else next tiers circularly, stopping after a full cycle. Shared by the
     // retry hook and the event-path failures (zero-output step, execution
-    // failed) so the anti-loop ladder applies everywhere.
+    // failed) so the anti-loop ladder applies everywhere. Random tiers
+    // re-draw from the models that have not consecutively failed; first
+    // tiers keep walking their candidate order from the cursor.
     const advanceAfterFailure = async (
       sessionID: string,
       plan: Plan,
@@ -580,7 +590,18 @@ export default Plugin.define({
       let cursor = plan.cursor
       let cycle = plan.cycle
       let exhausted = [...plan.exhausted]
+      let failedInTier = [...plan.failedInTier]
+      if (
+        tiers[startTier]?.models.some((ref) => sameModel(ref, failedRef)) &&
+        !failedInTier.some((ref) => sameModel(ref, failedRef))
+      ) {
+        failedInTier.push(failedRef)
+      }
       while (true) {
+        if (tiers[tierIndex].startFrom === "random") {
+          candidates = randomRemainingCandidates(tiers[tierIndex], failedInTier)
+          cursor = 0
+        }
         const found = await pick(sessionID, plan.agent, candidates, cursor)
         if (found) {
           plans.set(sessionID, {
@@ -590,6 +611,7 @@ export default Plugin.define({
             candidates,
             cursor: found.next,
             current: found.ref,
+            failedInTier,
             probing: tierIndex === startTier && probing,
             cycleStart: plan.cycleStart,
             cycle,
@@ -610,6 +632,7 @@ export default Plugin.define({
             tierName: tiers[tierIndex].name,
             candidates,
             cursor: candidates.length,
+            failedInTier,
             probing: false,
             cycle,
             exhausted,
@@ -625,12 +648,14 @@ export default Plugin.define({
         candidates = tierCandidates(tiers[tierIndex])
         cursor = 0
         probing = false
+        failedInTier = []
         current = {
           ...current,
           tierIndex,
           tierName: tiers[tierIndex].name,
           candidates,
           cursor: 0,
+          failedInTier,
           probing: false,
           cycle,
           exhausted,
@@ -849,6 +874,7 @@ export default Plugin.define({
       plan.cycleStart = plan.tierIndex
       plan.cycle = 0
       plan.exhausted = []
+      plan.failedInTier = []
       plan.probing = false
       plans.set(sessionID, plan)
       if (wasProbing) {
@@ -902,6 +928,7 @@ export default Plugin.define({
         candidates: ordered.candidates,
         cursor: ordered.cursor,
         current: ref,
+        failedInTier: [],
         probing: false,
         cycleStart: tierIndex,
         cycle: 0,

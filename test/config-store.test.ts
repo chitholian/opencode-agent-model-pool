@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { configFilePath, loadConfig, saveConfig, validateConfig } from "../config-store"
@@ -24,7 +24,9 @@ describe("configFilePath", () => {
   })
 
   test("falls back to ~/.config/opencode", () => {
-    expect(configFilePath({} as NodeJS.ProcessEnv)).toMatch(/\.config\/opencode\/agent-model-pool\.json$/)
+    // Either extension: which one you get depends on what is actually on
+    // disk in the fallback dir (.jsonc wins when present).
+    expect(configFilePath({} as NodeJS.ProcessEnv)).toMatch(/\.config\/opencode\/agent-model-pool\.jsonc?$/)
   })
 })
 
@@ -38,6 +40,98 @@ describe("loadConfig", () => {
   test("invalid JSON throws", () => {
     writeFileSync(path, "{nope")
     expect(() => loadConfig(path)).toThrow()
+  })
+
+  test("invalid JSONC throws", () => {
+    writeFileSync(path, '{ "tiers": { /* unterminated ')
+    expect(() => loadConfig(path)).toThrow()
+  })
+
+  test("JSONC with line/block comments and trailing commas parses like plain JSON", () => {
+    writeFileSync(
+      path,
+      `// header
+{
+  /* block
+     comment */
+  "tiers": {
+    "free": { "models": ["a/x", "a/y",], }, // trailing comma + comment
+  },
+  "agents": { "build": { "tiers": ["free", { "name": "paid", },], }, },
+}
+`,
+    )
+    expect(loadConfig(path).doc).toEqual({
+      tiers: { free: { models: ["a/x", "a/y"] } },
+      agents: { build: { tiers: ["free", { name: "paid" }] } },
+    })
+  })
+
+  test("comment-like and trailing-comma-like sequences inside strings are preserved verbatim", () => {
+    writeFileSync(
+      path,
+      `{
+  "custom": {
+    "url": "http://x",
+    "block": "/*not a comment*/",
+    "trailer": "a,]",
+    "brace": "x,}",
+    "line": "//not-a-comment",
+    "escaped": "a\\" // still in string",
+  },
+}
+`,
+    )
+    expect(loadConfig(path).doc.custom).toEqual({
+      url: "http://x",
+      block: "/*not a comment*/",
+      trailer: "a,]",
+      brace: "x,}",
+      line: "//not-a-comment",
+      escaped: 'a" // still in string',
+    })
+  })
+})
+
+describe("config file discovery (.jsonc wins over .json)", () => {
+  const env = () => ({ XDG_CONFIG_HOME: dir } as NodeJS.ProcessEnv)
+  const cfgDir = () => join(dir, "opencode")
+  const jsonPath = () => join(cfgDir(), "agent-model-pool.json")
+  const jsoncPath = () => join(cfgDir(), "agent-model-pool.jsonc")
+
+  test("neither file exists: defaults to .json (today's behaviour)", () => {
+    expect(configFilePath(env())).toBe(jsonPath())
+  })
+
+  test("only .json exists: uses .json", () => {
+    mkdirSync(cfgDir(), { recursive: true })
+    writeFileSync(jsonPath(), "{}\n")
+    expect(configFilePath(env())).toBe(jsonPath())
+  })
+
+  test("only .jsonc exists: discovers .jsonc", () => {
+    mkdirSync(cfgDir(), { recursive: true })
+    writeFileSync(jsoncPath(), "{}\n")
+    expect(configFilePath(env())).toBe(jsoncPath())
+  })
+
+  test("both exist: .jsonc takes precedence", () => {
+    mkdirSync(cfgDir(), { recursive: true })
+    writeFileSync(jsonPath(), "{}\n")
+    writeFileSync(jsoncPath(), "{}\n")
+    expect(configFilePath(env())).toBe(jsoncPath())
+  })
+
+  test("save writes back to the loaded .jsonc file (extension preserved, comments stripped)", () => {
+    mkdirSync(cfgDir(), { recursive: true })
+    writeFileSync(jsoncPath(), '// keep me not\n{ "tiers": { "free": { "models": ["a/x",] } } }\n')
+    const loaded = loadConfig(configFilePath(env()))
+    saveConfig(configFilePath(env()), { tiers: { free: { models: ["a/x", "a/y"] } } }, loaded.text)
+    expect(JSON.parse(readFileSync(jsoncPath(), "utf8"))).toEqual({
+      tiers: { free: { models: ["a/x", "a/y"] } },
+    })
+    expect(readFileSync(jsoncPath(), "utf8")).not.toContain("// keep me not")
+    expect(existsSync(jsonPath())).toBe(false)
   })
 })
 
@@ -72,6 +166,26 @@ describe("validateConfig", () => {
       agents: { build: { tiers: [{ name: "free" }, { name: "free" }] } },
     })
     expect(errors.join(" ")).toContain("duplicate")
+  })
+
+  test("accepts a string tier entry as shorthand for {name}", () => {
+    expect(
+      validateConfig({ agents: { build: { tiers: ["free", { name: "paid" }] } } }),
+    ).toEqual([])
+  })
+
+  test("rejects empty/whitespace string tier entries", () => {
+    expect(validateConfig({ agents: { build: { tiers: [""] } } }).length).toBeGreaterThan(0)
+    expect(validateConfig({ agents: { build: { tiers: ["  "] } } }).length).toBeGreaterThan(0)
+  })
+
+  test("rejects duplicate tier names across string and object entries", () => {
+    expect(
+      validateConfig({ agents: { build: { tiers: ["free", { name: "free" }] } } }).join(" "),
+    ).toContain("duplicate")
+    expect(
+      validateConfig({ agents: { build: { tiers: [{ name: "free" }, "free"] } } }).join(" "),
+    ).toContain("duplicate")
   })
 
   test("validates addModels/skipModels refs too", () => {
