@@ -2,19 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createCtx, sleep, until } from "./helpers"
 
 // Keep plugin log writes out of the real user log: env must be set before import.
 process.env.XDG_DATA_HOME = "/tmp/opencode/amp-test-data"
 const { default: plugin } = await import("../index")
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-const until = async (cond: () => boolean, ms = 5000) => {
-  const t = Date.now()
-  while (!cond()) {
-    if (Date.now() - t > ms) throw new Error("timeout waiting for condition")
-    await sleep(10)
-  }
-}
 
 const savedXdg = process.env.XDG_CONFIG_HOME
 let dir: string
@@ -32,60 +24,20 @@ const makeHarness = () => {
   process.env.XDG_CONFIG_HOME = dir
   file = join(dir, "opencode", "agent-model-pool.json")
 
-  const sessions = new Map<string, any>()
-  const switches: { sessionID: string; model: any }[] = []
-  const hooks = new Map<string, any>()
-  const queue: any[] = []
-  let wake: (() => void) | undefined
+  const h = createCtx({
+    models: [
+      { providerID: "a", id: "x", enabled: true, type: "chat" },
+      { providerID: "a", id: "y", enabled: true, type: "chat" },
+      { providerID: "a", id: "z", enabled: true, type: "chat" },
+    ],
+  })
+  h.ctx.options = {}
 
-  const ctx: any = {
-    options: {},
-    storage: {
-      get: async () => undefined,
-      set: async () => {},
-    },
-    model: {
-      list: async () => [
-        { providerID: "a", id: "x", enabled: true, type: "chat" },
-        { providerID: "a", id: "y", enabled: true, type: "chat" },
-        { providerID: "a", id: "z", enabled: true, type: "chat" },
-      ],
-    },
-    session: {
-      get: async ({ sessionID }: any) => sessions.get(sessionID),
-      context: async () => [],
-      switchModel: async ({ sessionID, model }: any) => {
-        switches.push({ sessionID, model })
-        const s = sessions.get(sessionID)
-        if (s) s.model = model
-      },
-      hook: async (kind: string, fn: any) => {
-        hooks.set(kind, fn)
-        return { dispose: async () => {} }
-      },
-    },
-    event: {
-      subscribe: async function* ({ signal }: any) {
-        while (!signal?.aborted) {
-          if (queue.length) {
-            yield queue.shift()
-            continue
-          }
-          await new Promise<void>((r) => (wake = r))
-        }
-      },
-    },
-  }
-
-  const push = (event: any) => {
-    queue.push(event)
-    wake?.()
-  }
   const createdSwitch = async (sessionID: string) => {
-    sessions.set(sessionID, { id: sessionID, parentID: "p", agent: "agent1" })
-    push({ type: "session.created", data: { sessionID, parentID: "p", agent: "agent1" } })
-    await until(() => switches.some((s) => s.sessionID === sessionID))
-    return switches.find((s) => s.sessionID === sessionID)!.model
+    h.sessions.set(sessionID, { id: sessionID, parentID: "p", agent: "agent1" })
+    h.push({ type: "session.created", data: { sessionID, parentID: "p", agent: "agent1" } })
+    await until(() => h.switches.some((s) => s.sessionID === sessionID))
+    return h.switches.find((s) => s.sessionID === sessionID)!.model
   }
   const writeConfig = (models: string[]) => {
     mkdirSync(join(dir, "opencode"), { recursive: true })
@@ -97,7 +49,7 @@ const makeHarness = () => {
     )
   }
 
-  return { ctx, sessions, switches, hooks, push, createdSwitch, writeConfig }
+  return { ...h, createdSwitch, writeConfig }
 }
 
 describe("config hot-reload (index wiring)", () => {

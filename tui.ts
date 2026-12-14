@@ -6,13 +6,13 @@ import {
   type ConfigStore,
   type LoadedConfig,
 } from "./config-store"
-import { parseModels, parseRef, refKey } from "./pool"
+import { parseModels, parseRef, refKey, tierEntryName } from "./pool"
 import { SwitchToast } from "./toast-rpc"
 
 // Minimal structural slice of the TUI context this editor uses. Keeping it
 // structural (instead of importing the full Context type) makes the flows
 // unit-testable with a mocked ctx.
-export type ModelLike = {
+type ModelLike = {
   providerID: string
   id?: string
   modelID?: string
@@ -20,14 +20,14 @@ export type ModelLike = {
   enabled?: boolean
 }
 
-export type DialogOption<V> = {
+type DialogOption<V> = {
   title: string
   value: V
   description?: string
   category?: string
 }
 
-export interface TuiContextLike {
+interface TuiContextLike {
   ui: {
     dialog: {
       select: <V>(options: {
@@ -95,10 +95,8 @@ const tierInfo = (tier: any): string => {
   return parts.length ? ` · ${parts.join(" · ")}` : ""
 }
 
-// All persistence goes through the injected store (direct fs today), so the
-// write path could be swapped (e.g. RPC to the server) without touching
-// these dialogs. Every action loads fresh, mutates a copy, and saves
-// immediately — there is no staging or dirty state.
+// All persistence goes through the injected store; every action loads fresh,
+// mutates a copy, and saves immediately (no staging or dirty state).
 export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore): Promise<void> => {
   const { dialog, toast } = ctx.ui
 
@@ -401,13 +399,6 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
     }
   }
 
-  const agentEntryName = (entry: any, index: number): string =>
-    typeof entry === "string" && entry.trim()
-      ? entry.trim()
-      : typeof entry?.name === "string" && entry.name.trim()
-        ? entry.name.trim()
-        : `tier${index + 1}`
-
   const refKeysOf = (list: readonly string[]): Set<string> =>
     new Set(list.map((m) => (parseRef(m) ? refKey(parseRef(m)!) : m)))
 
@@ -452,7 +443,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       if (!loaded) return
       const entry = ladder.get(loaded.doc)?.[index]
       if (!entry) return
-      const topName = agentEntryName(entry, index)
+      const topName = tierEntryName(entry, index)
       const topTier = loaded.doc.tiers?.[topName]
       const own: string[] = entry.models ?? []
       const hasOwn = parseModels(own).length > 0
@@ -584,20 +575,19 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         return
       }
 
-      if (typeof sel === "string" && sel.startsWith("prop:")) {
+      if (sel.startsWith("prop:")) {
         const field = sel.slice("prop:".length) as TierPropField
         await editTierProp(field, entry, topTier, `Clear (inherit from "${topName}")`, (v) => saveProp(field, v))
         continue
       }
 
-      if (typeof sel !== "string") continue
       const [kind, ...rest] = sel.split(":")
       const ref = rest.join(":")
-      const removeFrom = (
+      const removeFrom = async (
         listKey: "models" | "addModels" | "skipModels",
         confirmTitle: string,
         confirmMessage: string,
-      ) => async () => {
+      ) => {
         const confirmed = await dialog.confirm({ title: confirmTitle, message: confirmMessage })
         if (!confirmed) return
         await apply(loaded, (doc) => {
@@ -621,19 +611,19 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
             (own.length === 1
               ? `\n\nThis is the last own model — afterwards this tier inherits the top-level models again.`
               : ""),
-        )()
+        )
       } else if (kind === "added") {
         await removeFrom(
           "addModels",
           "Remove added model",
           `Remove ${ref} from ${ladder.label}'s addModels for "${topName}"?`,
-        )()
+        )
       } else if (kind === "skipped") {
         await removeFrom(
           "skipModels",
           "Stop skipping model",
           `Stop skipping ${ref} for ${ladder.label} in tier "${topName}"? It will come back from the inherited list.`,
-        )()
+        )
       } else if (kind === "inherited") {
         const confirmed = await dialog.confirm({
           title: "Skip inherited model",
@@ -666,7 +656,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           const to = at + dir
           if (at < 0 || to < 0 || to >= tiers.length)
             return fail(`Tier ${at + 1} cannot move ${dir < 0 ? "up" : "down"} for ${ladder.label}.`)
-          const tierName = agentEntryName(tiers[at], at)
+          const tierName = tierEntryName(tiers[at], at)
           ;[tiers[at], tiers[to]] = [tiers[to], tiers[at]]
           return ok(`Moved tier "${tierName}" ${dir < 0 ? "up" : "down"} for ${ladder.label}.`)
         })
@@ -676,7 +666,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         ...(currentValue ? { current: currentValue } : {}),
         options: [
           ...entries.map((entry, i) => {
-            const name = agentEntryName(entry, i)
+            const name = tierEntryName(entry, i)
             const ownCount = parseModels(entry?.models).length
             return {
               title: ownCount > 0 ? `${name} — own models: ${ownCount}` : `${name} — inherits top-level`,
@@ -707,7 +697,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       }
 
       if (sel === ladder.addValue) {
-        const inLadder = new Set(entries.map((e, i) => agentEntryName(e, i)))
+        const inLadder = new Set(entries.map((e, i) => tierEntryName(e, i)))
         const candidates = Object.keys(loaded.doc.tiers ?? {}).filter((n) => !inLadder.has(n.trim()))
         if (!candidates.length) {
           toast.show({ message: `No top-level tiers left to add to ${ladder.label}.`, variant: "warning" })
@@ -741,7 +731,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         return
       }
 
-      if (typeof sel === "string" && sel.startsWith(`${ladder.prefix}:`)) {
+      if (sel.startsWith(`${ladder.prefix}:`)) {
         await showLadderEntry(ladder, Number(sel.slice(ladder.prefix.length + 1)))
       }
     }
@@ -788,7 +778,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         continue
       }
 
-      if (typeof sel === "string" && sel.startsWith("agent:")) await showAgent(sel.slice("agent:".length))
+      if (sel.startsWith("agent:")) await showAgent(sel.slice("agent:".length))
     }
   }
 
@@ -813,7 +803,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       if (sel === undefined) return
 
       if (sel === "__add_tier__") {
-        const entered = await dialog.prompt({ title: "New tier", description: "Tier name:", placeholder: "e.g. cheap" })
+        const entered = await dialog.prompt({ title: "New tier", placeholder: "e.g. cheap" })
         if (entered === undefined) continue
         const name = entered.trim()
         if (!name) {

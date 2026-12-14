@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { seeded, sequence } from "./helpers"
 import {
   advanceTier,
   circuitHalfOpen,
@@ -202,14 +203,6 @@ describe("resolveTiers", () => {
 })
 
 describe("tierCandidates", () => {
-  const seeded = () => {
-    let seed = 7
-    return () => {
-      seed = (seed * 1664525 + 1013904223) % 4294967296
-      return seed / 4294967296
-    }
-  }
-
   test("first preserves the listed order", () => {
     const [tier] = resolveTiers({ tiers: [{ startFrom: "first", models: ["a/x", "b/y"] }] })
     expect(tierCandidates(tier).map((ref) => ref.id)).toEqual(["x", "y"])
@@ -228,11 +221,6 @@ describe("randomRemainingCandidates", () => {
   const [tier] = resolveTiers({
     tiers: [{ startFrom: "random", models: ["a/x", "b/y", "c/z", "d/w"] }],
   })
-  const sequence = (values: number[]) => {
-    let i = 0
-    return () => values[i++] ?? 0.99
-  }
-
   test("draws from the remaining models only, excluding consecutively failed ones", () => {
     // Remaining [y,z,w] shuffled by [0, 0.99] -> [w,z,y]: the head is a fresh
     // draw, not the sequential successor of the failed model.
@@ -330,14 +318,8 @@ describe("eligibleReturnTier", () => {
 describe("shuffle", () => {
   test("keeps every item and is deterministic with a seeded generator", () => {
     const values = [1, 2, 3, 4, 5]
-    let seed = 7
-    const random = () => {
-      seed = (seed * 1664525 + 1013904223) % 4294967296
-      return seed / 4294967296
-    }
-    const first = shuffle(values, random)
-    seed = 7
-    const second = shuffle(values, random)
+    const first = shuffle(values, seeded())
+    const second = shuffle(values, seeded())
     expect(first).toEqual(second)
     expect([...first].sort()).toEqual([...values].sort())
     expect(values).toEqual([1, 2, 3, 4, 5])

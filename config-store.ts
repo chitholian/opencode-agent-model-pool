@@ -2,19 +2,23 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, 
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { parse, printParseErrorCode, type ParseError } from "jsonc-parser"
-import { parseRef, refKey } from "./pool"
+import { parseRef, refKey, tierEntryName } from "./pool"
 
-// Shared XDG path logic (index.ts used to own these constants).
+// Shared XDG path logic.
 export const configHome = (env: NodeJS.ProcessEnv = process.env): string =>
   env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, "opencode") : join(homedir(), ".config", "opencode")
+
+// The two discovery filenames, single source of truth for configFilePath and
+// the index.ts directory watcher.
+export const configFileNames = ["agent-model-pool.json", "agent-model-pool.jsonc"] as const
 
 // Discovery: agent-model-pool.jsonc wins when present; otherwise the
 // long-standing .json path (also the default when neither file exists, so
 // a first save still creates .json). Every caller goes through here, so
 // reload and the TUI editor automatically read/write the loaded file.
 export const configFilePath = (env: NodeJS.ProcessEnv = process.env): string => {
-  const jsonc = join(configHome(env), "agent-model-pool.jsonc")
-  return existsSync(jsonc) ? jsonc : join(configHome(env), "agent-model-pool.json")
+  const jsonc = join(configHome(env), configFileNames[1])
+  return existsSync(jsonc) ? jsonc : join(configHome(env), configFileNames[0])
 }
 
 // Documents are round-tripped as parsed objects so unknown fields survive
@@ -34,11 +38,12 @@ const validateModelList = (errors: string[], list: unknown, where: string) => {
   }
   const seen = new Set<string>()
   for (const raw of list) {
-    if (typeof raw !== "string" || !parseRef(raw)) {
+    const parsed = typeof raw === "string" ? parseRef(raw) : undefined
+    if (!parsed) {
       errors.push(`invalid model reference ${JSON.stringify(raw)} in ${where}`)
       continue
     }
-    const key = refKey(parseRef(raw)!)
+    const key = refKey(parsed)
     if (seen.has(key)) errors.push(`duplicate model "${raw}" in ${where}`)
     seen.add(key)
   }
@@ -71,12 +76,7 @@ const validateTierList = (errors: string[], list: unknown, where: string) => {
     } else {
       validateTierObject(errors, tier, `${where}[${index}]`)
     }
-    const name =
-      typeof tier === "string" && tier.trim()
-        ? tier.trim()
-        : isRecord(tier) && typeof tier.name === "string" && tier.name.trim()
-          ? tier.name.trim()
-          : `tier${index + 1}`
+    const name = tierEntryName(tier, index)
     if (names.has(name)) errors.push(`duplicate tier name "${name}" in ${where}`)
     names.add(name)
   })
@@ -145,17 +145,15 @@ export const loadConfig = (path: string): LoadedConfig => {
   return { doc: doc as ConfigDocument, text }
 }
 
-// Validate (including a JSON round-trip) before touching disk, refuse to
-// overwrite a file that changed since `expectedText` was loaded, keep a
-// rotating .bak of the previous content, then replace atomically via a
-// temp file in the same directory + rename.
+// Validate before touching disk, refuse to overwrite a file that changed
+// since `expectedText` was loaded, keep a rotating .bak of the previous
+// content, then replace atomically via a temp file in the same directory +
+// rename.
 export const saveConfig = (path: string, doc: ConfigDocument, expectedText: string): void => {
   const errors = validateConfig(doc)
   if (errors.length) throw new ConfigError(errors.join("; "))
 
   const text = `${JSON.stringify(doc, null, 2)}\n`
-  const roundTripErrors = validateConfig(JSON.parse(text) as unknown)
-  if (roundTripErrors.length) throw new ConfigError(roundTripErrors.join("; "))
 
   let current = ""
   try {
@@ -187,9 +185,7 @@ export type ConfigStore = {
   save: (doc: ConfigDocument, expectedText: string) => void
 }
 
-// The write path sits behind this seam so the dialogs never care how the
-// document is persisted (direct fs today; an RPC-backed store could swap
-// in without touching tui.ts).
+// The write path sits behind this seam, so dialogs never touch fs directly.
 export const fileStore = (path: string): ConfigStore => ({
   load: () => loadConfig(path),
   save: (doc, expectedText) => saveConfig(path, doc, expectedText),

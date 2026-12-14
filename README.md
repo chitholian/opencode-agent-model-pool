@@ -1,11 +1,11 @@
 # opencode-agent-model-pool
 
 An [OpenCode](https://opencode.ai) V2 plugin that routes each agent through an
-ordered ladder of **model tiers** — for example a free tier, then a paid tier.
+ordered ladder of **model tiers**, for example a free tier then a paid tier.
 Each tier is a named list of models with its own pickup strategy and cooldown.
 
 - **Subagent sessions** pick a model when the session is created.
-- **Primary sessions** never switch at creation or on the first prompt — they
+- **Primary sessions** never switch at creation or on the first prompt; they
   keep their configured model until it actually errors.
 - On a provider error, the session falls forward to the next model in the
   tier and **sticks there** — it does not restart from the first model on the
@@ -59,7 +59,7 @@ and run `opencode reload`.
 
 > Configuration source: non-empty plugin `options` win; otherwise the plugin
 > reads the dedicated config file. A missing file is fine —
-> the plugin simply does nothing.
+> the plugin does nothing.
 
 The dedicated file may be named `agent-model-pool.jsonc` **or**
 `agent-model-pool.json` — if both exist, **`.jsonc` wins**. Either way it is
@@ -136,7 +136,7 @@ plugin) for editor completion and validation.
 | `name` | string | `tier1`, `tier2`, … | Tier name. Agent tiers match a top-level tier by this name. |
 | `startFrom` | `"random"` \| `"first"` | `"random"` | How the first model is chosen when a session enters the tier. Missing or invalid values mean `"random"`. Fallback within the tier follows the resulting order. |
 | `cooldownSeconds` | number ≥ 0 | — | When `> 0`, enables probe-back (see below). Absent/0 means this tier is never probed back into. |
-| `disabled` | boolean | false | Disabled tiers are skipped entirely — not validated, never picked. |
+| `disabled` | boolean | false | Disabled tiers are skipped entirely — not checked against the model catalog, never picked. |
 | `models` | string[] | `[]` | Model references: `provider/model`, optionally with a `#variant` suffix. Model ids may contain slashes. |
 | `addModels` | string[] | — | **Agent tiers only.** Appended (deduped, listed order) to the resolved model list, after `skipModels` removal. |
 | `skipModels` | string[] | — | **Agent tiers only.** Removed from the resolved model list before `addModels` is applied. |
@@ -212,14 +212,14 @@ tiers are open.
 
 ### Which errors trigger fallback
 
-Fallback happens on **any** error except user interrupts and
-context-overflow: whatever the HTTP status (including `200` errors reported
-over SSE, `422`, `3xx`), provider errors with no status, `no-route`, and
-`output-limit`. Providers reject requests model-specifically (unsupported
-params or features per route, per-model availability), so the next model may
-accept the same request; the tier/cycle ladder bounds the total switches per
-failure episode. User interrupts (abort/cancel/`Step interrupted`, matched
-on type, name or message) and context-overflow never switch. A step that
+Fallback happens on **any** error except user interrupts:
+whatever the HTTP status (including `200` errors reported over SSE, `422`,
+`3xx`), provider errors with no status, `no-route`, and `output-limit`.
+Providers reject requests model-specifically (unsupported params or features
+per route, per-model availability), so the next model may accept the same
+request; the tier/cycle ladder bounds the total switches per failure episode.
+User interrupts (abort/cancel/`Step interrupted`, matched on type, name or
+message) never switch. A step that
 ends `length`/`stop` with zero output tokens and no text/tool parts also
 switches for the next step instead of counting as a success — as does a
 pre-step `execution.failed` (e.g. `provider.no-route`), via the same ladder.
@@ -231,7 +231,7 @@ to no tier) with a fresh failure cycle, in both child and primary sessions.
 The plugin's own switches are ignored by this rule.
 
 When a failure switch actually changes the model, the TUI shows a
-`warning` toast — `Model pool`, e.g. `a/x → a/y (provider.internal 504 …)` —
+`warning` toast (`Model pool`, e.g. `a/x → a/y (provider.internal 504 …)`)
 bridged from the server plugin to the `./tui` companion over RPC. It is
 fire-and-forget: with no TUI attached the toast is silently dropped and
 the switch is unaffected. Initial picks, model restores, probe-backs,
@@ -260,8 +260,7 @@ set). It edits top-level tiers and per-agent configuration:
   inheriting — adds go to `addModels`, removals record `skipModels` — so
   inherited values are never silently materialized as an agent's own list.
   Tier references (`{ "name": … }` entries) can be added to / removed from a
-  ladder. Rename (delete + recreate) and editing
-  `startFrom`/`cooldownSeconds` are not supported in the editor.
+  ladder. Rename (delete + recreate) is not supported in the editor.
 
 Reordering is via the Ctrl+Up/Ctrl+Down shortcuts only (one step per action,
 on the selected row), and applies to stored ordered lists only: top-level
@@ -303,7 +302,7 @@ load, initial picks, retry errors, tier transitions, and probe outcomes.
 ## Development
 
 ```sh
-bun test          # unit tests for the pure selection logic (pool.ts)
+bun test          # all suites (pool, config store, wiring, reload, TUI)
 opencode reload   # reload plugins after editing index.ts / config
 ```
 

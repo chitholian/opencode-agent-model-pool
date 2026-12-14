@@ -76,7 +76,6 @@ export const parseRef = (raw: string): Ref | undefined => {
   if (slash <= 0 || slash === base.length - 1) return
   const providerID = base.slice(0, slash)
   const id = base.slice(slash + 1)
-  if (!providerID || !id) return
   return variant ? { providerID, id, variant } : { providerID, id }
 }
 
@@ -109,6 +108,13 @@ export const shuffle = <T>(items: readonly T[], random: () => number = Math.rand
 export const validCooldown = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
 
+// Shared tier-name rule: a string entry or {name} trimmed, else tier<index+1>.
+export const tierEntryName = (entry: unknown, index: number): string => {
+  if (typeof entry === "string" && entry.trim()) return entry.trim()
+  const name = (entry as TierConfig | undefined)?.name
+  return typeof name === "string" && name.trim() ? name.trim() : `tier${index + 1}`
+}
+
 // Only enabled, non-empty tiers participate, in listed order (low -> high).
 // An agent tier inherits the top-level tier with the same name: agent props
 // win when defined, except models — a non-empty agent models list wins,
@@ -123,7 +129,7 @@ export const resolveTiers = (
   (agent === undefined ? defaultTiers ?? [] : agent.tiers ?? [])
     .map((rawTier, index) => {
       const tier: TierConfig = typeof rawTier === "string" ? { name: rawTier } : rawTier
-      const name = tier.name?.trim() || `tier${index + 1}`
+      const name = tierEntryName(tier, index)
       const base = topTiers?.[name]
       const startFrom = tier.startFrom !== undefined ? tier.startFrom : base?.startFrom
 
@@ -206,7 +212,7 @@ export const eligibleReturnTier = (
   for (let i = 0; i < currentIndex && i < tiers.length; i++) {
     if (tierCooldown(tiers[i]) === undefined) continue
     const openUntil = openUntils[i] ?? 0
-    if (openUntil === 0 || openUntil <= now) return i
+    if (openUntil <= now) return i
   }
   return
 }

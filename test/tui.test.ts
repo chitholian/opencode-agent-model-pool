@@ -18,6 +18,11 @@ const readText = () => readFileSync(path, "utf8")
 const readDoc = () => JSON.parse(readText())
 const store = () => fileStore(path)
 
+const triggerOn = (bind: string, value: string) => (o: any) => {
+  o.actions.find((a: any) => a.bind === bind)?.onTrigger(value)
+  return undefined
+}
+
 const liveModels = [
   { providerID: "a", id: "a/x", modelID: "x", name: "X", enabled: true },
   { providerID: "a", id: "a/y", modelID: "y", name: "Y", enabled: true },
@@ -292,10 +297,6 @@ describe("per-agent editing", () => {
 })
 
 describe("model list reordering — no move rows", () => {
-  const triggerOn = (bind: string, value: string) => (o: any) => {
-    o.actions.find((a: any) => a.bind === bind)?.onTrigger(value)
-    return undefined
-  }
   const noMoveRows = (options: any[]) => {
     const values = options.map((o) => o.value)
     const titles = options.map((o) => o.title)
@@ -386,10 +387,6 @@ describe("model list reordering — no move rows", () => {
 })
 
 describe("shortcut-key reordering (footer actions)", () => {
-  const triggerOn = (bind: string, value: string) => (o: any) => {
-    o.actions.find((a: any) => a.bind === bind)?.onTrigger(value)
-    return undefined
-  }
 
   test("top-level tier dialog registers ctrl+up/ctrl+down actions; main tiers dialog has none", async () => {
     writeDoc({ tiers: { free: { models: ["a/x", "a/y"] } }, agents: {} })
@@ -783,10 +780,6 @@ describe("tier property editing (startFrom/cooldownSeconds/disabled)", () => {
 })
 
 describe("default tiers", () => {
-  const triggerOn = (bind: string, value: string) => (o: any) => {
-    o.actions.find((a: any) => a.bind === bind)?.onTrigger(value)
-    return undefined
-  }
 
   test("main menu shows Default tiers with its entry count", async () => {
     writeDoc({

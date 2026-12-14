@@ -63,14 +63,14 @@
         "disabled": {
           "type": "boolean",
           "default": false,
-          "description": "Disabled tiers are skipped entirely (not validated, never picked)."
+          "description": "Disabled tiers are skipped entirely (not checked against the model catalog, never picked)."
         },
         "models": { "$ref": "#/$defs/modelReferences" }
       }
     },
     "agentTier": {
       "type": "object",
-      "description": "A tier in an agent's ladder. Same fields as a top-level tier, plus addModels/skipModels. (Defined standalone rather than composed, so additionalProperties checks stay predictable.)",
+      "description": "A tier in an agent's ladder. Same fields as a top-level tier, plus addModels/skipModels.",
       "additionalProperties": false,
       "properties": {
         "name": {
@@ -91,7 +91,7 @@
         "disabled": {
           "type": "boolean",
           "default": false,
-          "description": "Disabled tiers are skipped entirely (not validated, never picked)."
+          "description": "Disabled tiers are skipped entirely (not checked against the model catalog, never picked)."
         },
         "models": { "$ref": "#/$defs/modelReferences" },
         "addModels": {

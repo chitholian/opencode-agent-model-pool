@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, watch, type FSWatcher } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
-import { configFilePath, loadConfig, validateConfig } from "./config-store"
+import { configFilePath, configFileNames, loadConfig, validateConfig } from "./config-store"
 import { Plugin } from "@opencode/plugin"
 import { SwitchToast } from "./toast-rpc"
 import {
@@ -72,7 +72,15 @@ export default Plugin.define({
 
     const log = (...parts: unknown[]) => writeLog("INFO", parts)
     const warn = (...parts: unknown[]) => writeLog("WARN", parts)
-    const note = (...parts: unknown[]) => writeLog("INFO", parts)
+
+    // Plan with the common empty/false/zero failure-episode defaults filled in.
+    const makePlan = (
+      seed: Pick<
+        Plan,
+        "agent" | "tierIndex" | "tierName" | "candidates" | "cursor" | "current" | "cycleStart"
+      > &
+        Partial<Plan>,
+    ): Plan => ({ failedInTier: [], probing: false, cycle: 0, exhausted: [], ...seed })
 
     // Server ctx has no ui.toast: bridge switch toasts to the ./tui
     // companion over RPC. Missing/failing rpc must never break switching.
@@ -105,7 +113,7 @@ export default Plugin.define({
         error?.status !== undefined && error?.status !== null ? error.status : undefined,
         error?.message ? String(error.message).replace(/\s+/g, " ").trim() : undefined,
       ]
-        .filter((part) => part !== undefined && part !== null && String(part).length > 0)
+        .filter((part) => part != null && String(part).length > 0)
         .map(String)
         .join(" ")
 
@@ -183,7 +191,7 @@ export default Plugin.define({
         watcher = watch(dirname(file), (_event: unknown, filename: unknown) => {
           // Either name can become (or stop being) the discovered file, so
           // reload on changes to both; configFilePath() picks the winner.
-          if (filename !== "agent-model-pool.json" && filename !== "agent-model-pool.jsonc") return
+          if (!(configFileNames as readonly string[]).includes(String(filename))) return
           if (reloadTimer) clearTimeout(reloadTimer)
           reloadTimer = setTimeout(() => {
             try {
@@ -233,6 +241,16 @@ export default Plugin.define({
     const readCircuits = async (agent: string, tiers: readonly ResolvedTier[]): Promise<number[]> =>
       Promise.all(tiers.map((tier) => readCircuit(agent, tier.name).then((c) => c.openUntil)))
 
+    const probingTier = (
+      tiers: readonly ResolvedTier[],
+      circuits: readonly number[],
+      index: number,
+      now: number,
+    ) =>
+      tiers.length > 1 &&
+      circuitHalfOpen({ openUntil: circuits[index] }, now) &&
+      tierCooldown(tiers[index]) !== undefined
+
     const markExhausted = async (agent: string, tier: ResolvedTier) => {
       const seconds = tierCooldown(tier)
       await writeCircuit(agent, tier.name, {
@@ -273,11 +291,6 @@ export default Plugin.define({
       } catch {
         return
       }
-    }
-
-    const getChild = async (sessionID: string): Promise<SessionInfo | undefined> => {
-      const session = await getSession(sessionID)
-      return session?.parentID ? session : undefined
     }
 
     // Raw config: `disabled` is kept distinct from absence so callers can
@@ -348,19 +361,15 @@ export default Plugin.define({
           const tier = tiers[i]
           if (!tier.models.some((ref) => sameModel(ref, current))) continue
           const rest = tierCandidates(tier).filter((ref) => !sameModel(ref, current))
-          return {
+          return makePlan({
             agent: agentName,
             tierIndex: i,
             tierName: tier.name,
             candidates: [current, ...rest],
             cursor: 1,
             current,
-            failedInTier: [],
-            probing: false,
             cycleStart: i,
-            cycle: 0,
-            exhausted: [],
-          }
+          })
         }
       }
 
@@ -368,10 +377,7 @@ export default Plugin.define({
       // if every tier is cooling, use the highest tier anyway.
       let start = tiers.findIndex((_, i) => !circuitOpen({ openUntil: circuits[i] }, now))
       if (start < 0) start = tiers.length - 1
-      const probingStart =
-        tiers.length > 1 &&
-        circuitHalfOpen({ openUntil: circuits[start] }, now) &&
-        tierCooldown(tiers[start]) !== undefined
+      const probingStart = probingTier(tiers, circuits, start, now)
 
       const visited: number[] = []
       for (let step = 0; step < tiers.length; step++) {
@@ -385,19 +391,18 @@ export default Plugin.define({
           continue
         }
         if (probingStart && i === start) await reserveTier(agentName, tier)
-        return {
+        return makePlan({
           agent: agentName,
           tierIndex: i,
           tierName: tier.name,
           candidates,
           cursor: picked.next,
           current: picked.ref,
-          failedInTier: [],
           probing: probingStart && i === start,
           cycleStart: start,
           cycle: i < start ? 1 : 0,
           exhausted: visited,
-        }
+        })
       }
       return
     }
@@ -445,11 +450,11 @@ export default Plugin.define({
         model: data.model,
       }
       if (!session.agent) {
-        const fetched = await getChild(session.id)
-        if (!fetched) return
+        const fetched = await getSession(session.id)
+        if (!fetched?.parentID) return
         const plan = await ensurePlan(fetched, true)
         if (plan) {
-          note(
+          log(
             `initial session=${session.id} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
           )
         }
@@ -457,7 +462,7 @@ export default Plugin.define({
       }
       const plan = await ensurePlan(session, true)
       if (plan) {
-        note(
+        log(
           `initial session=${session.id} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
         )
       }
@@ -511,19 +516,16 @@ export default Plugin.define({
       const picked = await pick(sessionID, plan.agent, candidates, 0)
       if (!picked) return
       if (probing) await reserveTier(plan.agent, targetTier)
-      plans.set(sessionID, {
+      plans.set(sessionID, makePlan({
         agent: plan.agent,
         tierIndex: target,
         tierName: targetTier.name,
         candidates,
         cursor: picked.next,
         current: picked.ref,
-        failedInTier: [],
         probing,
         cycleStart: target,
-        cycle: 0,
-        exhausted: [],
-      })
+      }))
       log(`${currentTier.name} -> ${targetTier.name}${probing ? " probe" : ""} agent=${plan.agent} model=${refKey(picked.ref)}`)
     }
 
@@ -557,25 +559,20 @@ export default Plugin.define({
       }
 
       const tier = tiers[tierIndex]
-      const probing =
-        tiers.length > 1 &&
-        circuitHalfOpen({ openUntil: circuits[tierIndex] }, now) &&
-        tierCooldown(tier) !== undefined
+      const probing = probingTier(tiers, circuits, tierIndex, now)
       if (probing) await reserveTier(agentName, tier)
       const ordered = orderForRetry(tierCandidates(tier), failed)
-      return {
+      return makePlan({
         agent: agentName,
         tierIndex,
         tierName: tier.name,
         candidates: ordered.candidates,
         cursor: ordered.cursor,
         current: failed,
-        failedInTier: [],
         probing,
         cycleStart: tierIndex,
-        cycle: 0,
         exhausted,
-      }
+      })
     }
 
     // Advance past plan.current after a failure: next candidate in the tier,
@@ -613,7 +610,7 @@ export default Plugin.define({
         }
         const found = await pick(sessionID, plan.agent, candidates, cursor)
         if (found) {
-          plans.set(sessionID, {
+          plans.set(sessionID, makePlan({
             agent: plan.agent,
             tierIndex,
             tierName: tiers[tierIndex].name,
@@ -625,7 +622,7 @@ export default Plugin.define({
             cycleStart: plan.cycleStart,
             cycle,
             exhausted,
-          })
+          }))
           notifySwitch(failedRef, found.ref, cause, sessionID)
           return found.ref
         }
@@ -635,7 +632,7 @@ export default Plugin.define({
         const advance = advanceTier(tierIndex, tiers.length, plan.cycleStart, cycle, exhausted)
         if (!advance) {
           // Full cycle(s) with no success: break out, no further switches.
-          plans.set(sessionID, {
+          plans.set(sessionID, makePlan({
             ...current,
             tierIndex,
             tierName: tiers[tierIndex].name,
@@ -645,7 +642,7 @@ export default Plugin.define({
             probing: false,
             cycle,
             exhausted,
-          })
+          }))
           log(`all tiers exhausted agent=${plan.agent}; giving up`)
           return
         }
@@ -681,13 +678,13 @@ export default Plugin.define({
         const agent = agentConfig(existing.agent)
         if (agent?.disabled === true) {
           plans.delete(sessionID)
-          note(`failure switch declined session=${sessionID} reason=agent-disabled agent=${existing.agent}`)
+          log(`failure switch declined session=${sessionID} reason=agent-disabled agent=${existing.agent}`)
           return
         }
         const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
         if (tiers[existing.tierIndex]?.name !== existing.tierName) {
           plans.delete(sessionID)
-          note(`failure switch declined session=${sessionID} reason=tier-changed agent=${existing.agent}`)
+          log(`failure switch declined session=${sessionID} reason=tier-changed agent=${existing.agent}`)
           return
         }
         return existing
@@ -696,24 +693,24 @@ export default Plugin.define({
       const agentName = session?.agent
       const agent = agentConfig(agentName)
       if (!session?.model) {
-        note(`failure switch declined session=${sessionID} reason=no-session-model`)
+        log(`failure switch declined session=${sessionID} reason=no-session-model`)
         return
       }
       if (!agentName) {
-        note(`failure switch declined session=${sessionID} reason=agent-not-configured agent=-`)
+        log(`failure switch declined session=${sessionID} reason=agent-not-configured agent=-`)
         return
       }
       if (agent?.disabled === true) {
-        note(`failure switch declined session=${sessionID} reason=agent-disabled agent=${agentName}`)
+        log(`failure switch declined session=${sessionID} reason=agent-disabled agent=${agentName}`)
         return
       }
       const plan = await planForRetry(agentName, agent, session.model)
       if (!plan) {
-        note(`failure switch declined session=${sessionID} reason=no-plan`)
+        log(`failure switch declined session=${sessionID} reason=no-plan`)
         return
       }
       plans.set(sessionID, plan)
-      note(
+      log(
         `failure plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing}`,
       )
       return plan
@@ -725,14 +722,14 @@ export default Plugin.define({
       const agent = agentConfig(plan.agent)
       if (agent?.disabled === true) return
       const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
-      note(
+      log(
         `${reason} session=${sessionID} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
       )
       const found = await advanceAfterFailure(sessionID, plan, tiers, cause)
       if (found) {
         log(`${reason} fallback session=${sessionID} agent=${plan.agent} model=${refKey(found)}`)
       } else {
-        note(`${reason} declined session=${sessionID} reason=no-next-model agent=${plan.agent}`)
+        log(`${reason} declined session=${sessionID} reason=no-next-model agent=${plan.agent}`)
       }
     }
 
@@ -761,17 +758,16 @@ export default Plugin.define({
       const sessionID = event?.sessionID ? String(event.sessionID) : ""
       const modelDesc = event.model ? refKey(event.model) : "-"
       if (!sessionID) {
-        note(`retry declined reason=no-session-id model=${modelDesc}`)
+        log(`retry declined reason=no-session-id model=${modelDesc}`)
         return
       }
       if (!event.model) {
-        note(`retry declined session=${sessionID} reason=no-model`)
+        log(`retry declined session=${sessionID} reason=no-model`)
         return
       }
       if (!shouldFallback(event.error)) {
-        const reason = isUserInterrupt(event.error) ? "user-interrupt" : "context-overflow"
-        note(
-          `retry declined session=${sessionID} model=${modelDesc} reason=${reason} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
+        log(
+          `retry declined session=${sessionID} model=${modelDesc} reason=user-interrupt type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
         )
         return
       }
@@ -780,36 +776,36 @@ export default Plugin.define({
       if (!plan) {
         const session = await getSession(sessionID)
         if (!session) {
-          note(`retry declined session=${sessionID} model=${modelDesc} reason=session-not-found`)
+          log(`retry declined session=${sessionID} model=${modelDesc} reason=session-not-found`)
           return
         }
         const agentName = session.agent ?? (event.agent ? String(event.agent) : undefined)
         const agent = agentConfig(agentName)
         if (!agentName) {
-          note(
+          log(
             `retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=-`,
           )
           return
         }
         if (agent?.disabled === true) {
-          note(
+          log(
             `retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${agentName}`,
           )
           return
         }
         if (session.model && !sameModel(session.model, event.model)) {
-          note(
+          log(
             `retry declined session=${sessionID} reason=model-mismatch sessionModel=${refKey(session.model)} eventModel=${modelDesc}`,
           )
           return
         }
         plan = await planForRetry(String(agentName), agent, event.model)
         if (!plan) {
-          note(`retry declined session=${sessionID} model=${modelDesc} reason=no-plan`)
+          log(`retry declined session=${sessionID} model=${modelDesc} reason=no-plan`)
           return
         }
         plans.set(sessionID, plan)
-        note(
+        log(
           `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing}`,
         )
       } else {
@@ -819,13 +815,13 @@ export default Plugin.define({
           const agent = agentConfig(session.agent)
           if (agent?.disabled === true) {
             plans.delete(sessionID)
-            note(
+            log(
               `retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${session.agent}`,
             )
             return
           }
           if (session.model && !sameModel(session.model, event.model)) {
-            note(
+            log(
               `retry declined session=${sessionID} reason=model-mismatch sessionModel=${refKey(session.model)} eventModel=${modelDesc}`,
             )
             return
@@ -833,12 +829,12 @@ export default Plugin.define({
           const rebuilt = await planForRetry(session.agent, agent, event.model)
           if (!rebuilt) {
             plans.delete(sessionID)
-            note(`retry declined session=${sessionID} model=${modelDesc} reason=no-plan`)
+            log(`retry declined session=${sessionID} model=${modelDesc} reason=no-plan`)
             return
           }
           plan = rebuilt
           plans.set(sessionID, plan)
-          note(
+          log(
             `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing} reason=agent-change`,
           )
         }
@@ -847,25 +843,25 @@ export default Plugin.define({
       const agent = agentConfig(plan.agent)
       if (agent?.disabled === true) {
         plans.delete(sessionID)
-        note(`retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${plan.agent}`)
+        log(`retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${plan.agent}`)
         return
       }
       const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
       if (tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
-        note(
+        log(
           `retry declined session=${sessionID} model=${modelDesc} reason=tier-changed agent=${plan.agent} planTier=${plan.tierName}`,
         )
         return
       }
       if (!sameModel(plan.current, event.model)) {
-        note(
+        log(
           `retry declined session=${sessionID} reason=stale-model planModel=${refKey(plan.current)} eventModel=${modelDesc}`,
         )
         return
       }
 
-      note(
+      log(
         `retry session=${sessionID} agent=${plan.agent} model=${refKey(plan.current)} tier=${plan.tierName} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
       )
 
@@ -899,7 +895,6 @@ export default Plugin.define({
       plan.exhausted = []
       plan.failedInTier = []
       plan.probing = false
-      plans.set(sessionID, plan)
       if (wasProbing) {
         await writeCircuit(plan.agent, plan.tierName, { openUntil: 0 })
         log(`${plan.tierName} probe succeeded agent=${plan.agent}; circuit closed`)
@@ -920,7 +915,6 @@ export default Plugin.define({
         return
       }
       plan.probing = false
-      plans.set(sessionID, plan)
       const seconds = tierCooldown(tiers[plan.tierIndex])
       if (seconds !== undefined) {
         await writeCircuit(plan.agent, plan.tierName, { openUntil: Date.now() + seconds * 1000 })
@@ -948,20 +942,16 @@ export default Plugin.define({
       const at = findTier(tiers, ref)
       const tierIndex = at < 0 ? 0 : at
       const ordered = orderForRetry(tierCandidates(tiers[tierIndex]), ref)
-      plans.set(sessionID, {
+      plans.set(sessionID, makePlan({
         agent: plan.agent,
         tierIndex,
         tierName: tiers[tierIndex].name,
         candidates: ordered.candidates,
         cursor: ordered.cursor,
         current: ref,
-        failedInTier: [],
-        probing: false,
         cycleStart: tierIndex,
-        cycle: 0,
-        exhausted: [],
-      })
-      note(
+      }))
+      log(
         `manual model selected session=${sessionID} agent=${plan.agent} tier=${tiers[tierIndex].name} model=${refKey(ref)}`,
       )
     }
@@ -978,7 +968,7 @@ export default Plugin.define({
       if (event.type === "session.step.ended") {
         if (data.finish !== "error") {
           if (isUserInterrupt(data.error)) {
-            note(`step.ended user interrupt session=${sessionID}; ignoring`)
+            log(`step.ended user interrupt session=${sessionID}; ignoring`)
           } else {
             let step: any = data
             const out = stepOutputTokens(data)
@@ -1020,9 +1010,8 @@ export default Plugin.define({
           await reopenProbe(sessionID)
           await switchAfterFailure(sessionID, "execution-failed", errorCause(data.error) || "execution-failed")
         } else {
-          const reason = isUserInterrupt(data.error) ? "user-interrupt" : "context-overflow"
-          note(
-            `execution.failed declined session=${sessionID} reason=${reason} type=${data.error?.type ?? "-"} status=${data.error?.status ?? "-"} message=${String(data.error?.message ?? "").slice(0, 160)}`,
+          log(
+            `execution.failed declined session=${sessionID} reason=user-interrupt type=${data.error?.type ?? "-"} status=${data.error?.status ?? "-"} message=${String(data.error?.message ?? "").slice(0, 160)}`,
           )
           await reopenProbe(sessionID)
         }
