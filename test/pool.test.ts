@@ -468,9 +468,11 @@ describe("shouldFallback", () => {
     ).toBe(true)
   })
 
-  test("rejects context and abort failures regardless of status", () => {
-    expect(shouldFallback({ status: 400, type: "context.overflow" })).toBe(false)
-    expect(shouldFallback({ type: "context.overflow" })).toBe(false)
+  test("accepts context and abort failures for retry (returns true)", () => {
+    // Context errors and other real errors should trigger retry;
+    // only user interrupt and full tier exhaustion decline.
+    expect(shouldFallback({ status: 400, type: "context.overflow" })).toBe(true)
+    expect(shouldFallback({ type: "context.overflow" })).toBe(true)
     expect(shouldFallback({ type: "aborted" })).toBe(false)
     expect(shouldFallback({ type: "cancelled" })).toBe(false)
   })

@@ -296,10 +296,6 @@ export const isUserInterrupt = (error: unknown): boolean => {
 
 export const shouldFallback = (error: FallbackError | string | undefined): boolean => {
   if (isUserInterrupt(error)) return false
-  // Context overflow is model-independent (every model fails the same way);
-  // core already excludes it before the retry hook, kept here as a guard.
-  const type = typeof error === "string" ? "" : String(error?.type ?? "").toLowerCase()
-  if (type.includes("context")) return false
   // Any other error switches, whatever its status: providers also report
   // failures over HTTP 200 SSE error bodies, and reject requests
   // model-specifically (422, no-route, output-limit…). The tier/cycle
