@@ -119,6 +119,7 @@ plugin) for editor completion and validation.
 | Key | Description |
 | --- | --- |
 | `tiers` | Reusable tiers keyed by name. An agent tier with a matching `name` inherits from the top-level tier. Tiers nobody references are unused. |
+| `defaultTiers` | Tier ladder inherited by agents not listed in `agents`. Same shape as an agent's `tiers`. An agent listed in `agents` uses only its own `tiers`; an explicit `"tiers": []` opts it out of these defaults. |
 | `agents` | Per-agent configuration, keyed by agent name. |
 
 ### Agent
@@ -155,7 +156,9 @@ An agent tier inherits the top-level tier with the same `name`:
   so `addModels` alone can also build a tier with no top-level match.
 
 Only tiers listed in an agent's `tiers` array participate — the agent's list
-defines both membership and order.
+defines both membership and order. Agents absent from `agents` use
+`defaultTiers` instead; an explicit `"tiers": []` opts an agent out, and a
+`disabled` agent is ignored entirely (it inherits nothing).
 
 A plain string entry (e.g. `"free"`) is shorthand for `{ "name": "free" }` —
 it only inherits the matching top-level tier; use the object form for

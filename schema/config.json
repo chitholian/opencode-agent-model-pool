@@ -12,6 +12,20 @@
       "description": "Reusable tiers keyed by name. An agent tier with a matching name inherits this tier's values unless it overrides them.",
       "additionalProperties": { "$ref": "#/$defs/tier" }
     },
+    "defaultTiers": {
+      "type": "array",
+      "description": "Tier ladder inherited by agents absent from `agents`. An agent present in `agents` uses only its own `tiers`, so an explicit empty array opts out of these defaults.",
+      "items": {
+        "anyOf": [
+          { "$ref": "#/$defs/agentTier" },
+          {
+            "type": "string",
+            "minLength": 1,
+            "description": "Shorthand for {\"name\": \"<string>\"}: inherits the top-level tier with this name."
+          }
+        ]
+      }
+    },
     "agents": {
       "type": "object",
       "description": "Per-agent tier ladders, ordered low to high.",

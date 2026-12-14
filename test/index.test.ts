@@ -398,6 +398,61 @@ describe("random tier failure handling", () => {
   })
 })
 
+describe("defaultTiers inheritance (index wiring)", () => {
+  const createdNoWait = (h: any, sessionID: string, agent = "agent1") => {
+    h.sessions.set(sessionID, { id: sessionID, parentID: "p", agent })
+    h.push({ type: "session.created", data: { sessionID, parentID: "p", agent } })
+  }
+
+  test("an agent absent from the agents map inherits defaultTiers", async () => {
+    const h = makeHarness()
+    h.ctx.options = {
+      defaultTiers: [{ name: "t1", startFrom: "first", models: ["a/x"] }],
+      agents: {},
+    }
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      createdNoWait(h, "sabsent", "other")
+      await until(() => h.switches.some((s) => s.sessionID === "sabsent"))
+      expect(h.switches.at(-1)).toEqual({ sessionID: "sabsent", model: { providerID: "a", id: "x" } })
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("an agent with an explicit empty tiers list opts out of defaultTiers", async () => {
+    const h = makeHarness()
+    h.ctx.options = {
+      defaultTiers: [{ name: "t1", models: ["a/x"] }],
+      agents: { agent1: { tiers: [] } },
+    }
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      createdNoWait(h, "sempty")
+      await sleep(80)
+      expect(h.switches).toHaveLength(0)
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("a disabled agent is ignored and does not inherit defaultTiers", async () => {
+    const h = makeHarness()
+    h.ctx.options = {
+      defaultTiers: [{ name: "t1", models: ["a/x"] }],
+      agents: { agent1: { disabled: true } },
+    }
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      createdNoWait(h, "sdisabled")
+      await sleep(80)
+      expect(h.switches).toHaveLength(0)
+    } finally {
+      await dispose()
+    }
+  })
+})
+
 describe("model-switch toast RPC (index wiring)", () => {
   test("registers the switch contract and emits once on a retry switch, not on the initial pick", async () => {
     const h = makeHarness()

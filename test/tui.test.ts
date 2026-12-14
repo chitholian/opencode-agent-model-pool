@@ -781,3 +781,152 @@ describe("tier property editing (startFrom/cooldownSeconds/disabled)", () => {
     expect(readDoc().agents.build.tiers[0].disabled).toBe(true)
   })
 })
+
+describe("default tiers", () => {
+  const triggerOn = (bind: string, value: string) => (o: any) => {
+    o.actions.find((a: any) => a.bind === bind)?.onTrigger(value)
+    return undefined
+  }
+
+  test("main menu shows Default tiers with its entry count", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"] }, paid: { models: ["b/z"] } },
+      defaultTiers: [{ name: "free" }, { name: "paid" }],
+    })
+    const h = makeCtx()
+    h.selectQ.push(undefined)
+    await runModelPoolEditor(h.ctx, store())
+    const row = h.calls.selects[0].options.find((o: any) => o.value === "__defaults__")
+    expect(row?.title).toContain("Default tiers")
+    expect(row?.title).toContain("2")
+  })
+
+  test("main menu shows (none) when defaultTiers is unset", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } } })
+    const h = makeCtx()
+    h.selectQ.push(undefined)
+    await runModelPoolEditor(h.ctx, store())
+    const row = h.calls.selects[0].options.find((o: any) => o.value === "__defaults__")
+    expect(row?.title.toLowerCase()).toContain("none")
+  })
+
+  test("add tier reference appends to defaultTiers", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"] }, paid: { models: ["b/z"] } },
+      defaultTiers: [{ name: "free" }],
+    })
+    const h = makeCtx()
+    h.selectQ.push("__defaults__", "__add_default_tier__", "paid", undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().defaultTiers).toEqual([{ name: "free" }, { name: "paid" }])
+  })
+
+  test("removing the last default tier leaves an explicit empty array", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, defaultTiers: [{ name: "free" }] })
+    const h = makeCtx()
+    h.selectQ.push("__defaults__", "defaultTier:0", "__remove_ladder_tier__", undefined, undefined, undefined)
+    h.confirmQ.push(true)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().defaultTiers).toEqual([])
+  })
+
+  test("move shortcut reorders defaultTiers", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"] }, paid: { models: ["b/z"] } },
+      defaultTiers: [{ name: "free" }, { name: "paid" }],
+    })
+    const h = makeCtx()
+    h.selectQ.push("__defaults__", triggerOn("ctrl+up", "defaultTier:1"), undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().defaultTiers.map((t: any) => t.name)).toEqual(["paid", "free"])
+  })
+
+  test("editing a default entry's prop materializes the string and saves", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, defaultTiers: ["free"] })
+    const h = makeCtx()
+    h.selectQ.push("__defaults__", "defaultTier:0", "prop:startFrom", "first", undefined, undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().defaultTiers[0]).toEqual({ name: "free", startFrom: "first" })
+  })
+
+  test("adding a model to a default entry without own models lands in addModels", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, defaultTiers: [{ name: "free" }] })
+    const h = makeCtx()
+    h.selectQ.push("__defaults__", "defaultTier:0", "__add_model__", "b/z", undefined, undefined, undefined, undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().defaultTiers[0].addModels).toEqual(["b/z"])
+  })
+})
+
+describe("agent management", () => {
+  test("empty agents map still offers Add agent and creates a { tiers: [] } agent", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("__agents__", "__add_agent__", undefined, undefined, undefined)
+    h.promptQ.push("build")
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().agents.build).toEqual({ tiers: [] })
+    expect(h.calls.prompts[0].description.toLowerCase()).toContain("ignore")
+  })
+
+  test("empty agent name is rejected and the file is untouched", async () => {
+    writeDoc({ agents: { build: { tiers: [] } } })
+    const before = readText()
+    const h = makeCtx()
+    h.selectQ.push("__agents__", "__add_agent__", undefined, undefined)
+    h.promptQ.push("   ")
+    await runModelPoolEditor(h.ctx, store())
+    expect(readText()).toBe(before)
+    expect(h.calls.toasts.some((t: any) => t.variant === "error")).toBe(true)
+  })
+
+  test("duplicate agent name (trimmed) is rejected and the file is untouched", async () => {
+    writeDoc({ agents: { build: { tiers: [] } } })
+    const before = readText()
+    const h = makeCtx()
+    h.selectQ.push("__agents__", "__add_agent__", undefined, undefined)
+    h.promptQ.push(" build ")
+    await runModelPoolEditor(h.ctx, store())
+    expect(readText()).toBe(before)
+    expect(h.calls.toasts.some((t: any) => t.variant === "error")).toBe(true)
+  })
+
+  test("delete agent from its view; confirmation notes default inheritance", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"] } },
+      defaultTiers: [{ name: "free" }],
+      agents: { build: { tiers: [{ name: "free" }] } },
+    })
+    const h = makeCtx()
+    h.selectQ.push("__agents__", "agent:build", "__delete_agent__", undefined, undefined)
+    h.confirmQ.push(true)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().agents.build).toBeUndefined()
+    const msg = h.calls.confirms[0].message.toLowerCase()
+    expect(msg).toContain("inherit")
+    expect(msg).toContain("default")
+  })
+
+  test("delete agent with no default tiers warns it will be ignored", async () => {
+    writeDoc({ agents: { build: { tiers: [] } } })
+    const h = makeCtx()
+    h.selectQ.push("__agents__", "agent:build", "__delete_agent__", undefined, undefined)
+    h.confirmQ.push(true)
+    await runModelPoolEditor(h.ctx, store())
+    expect(h.calls.confirms[0].message.toLowerCase()).toContain("ignore")
+  })
+
+  test("delete top-tier warning mentions agents inheriting the default tiers", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"] } },
+      defaultTiers: [{ name: "free" }],
+      agents: {},
+    })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "__delete_tier__", undefined, undefined)
+    h.confirmQ.push(true)
+    await runModelPoolEditor(h.ctx, store())
+    const msg = h.calls.confirms[0].message.toLowerCase()
+    expect(msg).toContain("default")
+  })
+})

@@ -188,6 +188,14 @@ describe("validateConfig", () => {
     ).toContain("duplicate")
   })
 
+  test("validates defaultTiers like an agent tier list", () => {
+    expect(validateConfig({ defaultTiers: ["free", { name: "paid" }] })).toEqual([])
+    expect(validateConfig({ defaultTiers: {} }).length).toBeGreaterThan(0)
+    expect(validateConfig({ defaultTiers: [""] }).length).toBeGreaterThan(0)
+    expect(validateConfig({ defaultTiers: [{ models: ["bad"] }] }).join(" ")).toContain("bad")
+    expect(validateConfig({ defaultTiers: [{ name: "free" }, "free"] }).join(" ")).toContain("duplicate")
+  })
+
   test("validates addModels/skipModels refs too", () => {
     const errors = validateConfig({
       agents: { build: { tiers: [{ name: "free", addModels: ["bad"], skipModels: ["a/x", "a/x"] }] } },

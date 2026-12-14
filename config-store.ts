@@ -57,6 +57,31 @@ const validateTierObject = (errors: string[], tier: unknown, where: string) => {
   validateModelList(errors, tier.skipModels, `${where}.skipModels`)
 }
 
+const validateTierList = (errors: string[], list: unknown, where: string) => {
+  if (list === undefined) return
+  if (!Array.isArray(list)) {
+    errors.push(`${where} must be an array`)
+    return
+  }
+  const names = new Set<string>()
+  list.forEach((tier, index) => {
+    // A string entry is shorthand for { name: tier }.
+    if (typeof tier === "string") {
+      if (!tier.trim()) errors.push(`${where}[${index}] has an empty tier name`)
+    } else {
+      validateTierObject(errors, tier, `${where}[${index}]`)
+    }
+    const name =
+      typeof tier === "string" && tier.trim()
+        ? tier.trim()
+        : isRecord(tier) && typeof tier.name === "string" && tier.name.trim()
+          ? tier.name.trim()
+          : `tier${index + 1}`
+    if (names.has(name)) errors.push(`duplicate tier name "${name}" in ${where}`)
+    names.add(name)
+  })
+}
+
 // Strict validation for editor writes and server reloads. The server's
 // initial load stays lenient (per-field warnings); a reload must never swap
 // in a document this rejects.
@@ -75,6 +100,10 @@ export const validateConfig = (doc: unknown): string[] => {
     }
   }
 
+  if (doc.defaultTiers !== undefined) {
+    validateTierList(errors, doc.defaultTiers, "defaultTiers")
+  }
+
   if (doc.agents !== undefined) {
     if (!isRecord(doc.agents)) {
       errors.push("agents must be an object keyed by agent name")
@@ -84,28 +113,7 @@ export const validateConfig = (doc: unknown): string[] => {
           errors.push(`agents.${agentName} must be an object`)
           continue
         }
-        if (agent.tiers === undefined) continue
-        if (!Array.isArray(agent.tiers)) {
-          errors.push(`agents.${agentName}.tiers must be an array`)
-          continue
-        }
-        const names = new Set<string>()
-        agent.tiers.forEach((tier, index) => {
-          // A string entry is shorthand for { name: tier }.
-          if (typeof tier === "string") {
-            if (!tier.trim()) errors.push(`agents.${agentName}.tiers[${index}] has an empty tier name`)
-          } else {
-            validateTierObject(errors, tier, `agents.${agentName}.tiers[${index}]`)
-          }
-          const name =
-            typeof tier === "string" && tier.trim()
-              ? tier.trim()
-              : isRecord(tier) && typeof tier.name === "string" && tier.name.trim()
-                ? tier.name.trim()
-                : `tier${index + 1}`
-          if (names.has(name)) errors.push(`duplicate tier name "${name}" for agent "${agentName}"`)
-          names.add(name)
-        })
+        validateTierList(errors, agent.tiers, `agents.${agentName}.tiers`)
       }
     }
   }

@@ -200,7 +200,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
 
   // Common tier properties editable in both tier dialogs. Display mirrors
   // pool.resolveTiers: an own (stored) value wins; otherwise the inherited
-  // top-level value (per-agent only), else the runtime default
+  // top-level value (ladder entries only), else the runtime default
   // (startFrom=random, cooldownSeconds=none, disabled=false).
   type TierPropField = "startFrom" | "cooldownSeconds" | "disabled"
   const tierPropLabel = (field: TierPropField, stored: any, inherited: any): string => {
@@ -345,14 +345,26 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
             else inheriting.push(agentName)
           }
         }
+        let defaultsInherit = false
+        let defaultsOwn = false
+        for (const entry of loaded.doc.defaultTiers ?? []) {
+          const entryName = typeof entry === "string" ? entry.trim() : entry.name?.trim() || ""
+          if (entryName !== name) continue
+          if (typeof entry !== "string" && parseModels(entry.models).length > 0) defaultsOwn = true
+          else defaultsInherit = true
+        }
         const message =
           `Delete the top-level tier "${name}"?\n\n` +
           (inheriting.length
             ? `These agents inherit this tier's models and will lose them: ${inheriting.join(", ")}. Their tier entry may drop out of the ladder.`
             : `No agent inherits this tier.`) +
+          (defaultsInherit
+            ? `\n\nAgents that inherit the default tiers (absent from "agents") also lose this tier's models.`
+            : "") +
           (ownList.length
             ? `\n\nUnaffected (their own models list wins): ${ownList.join(", ")}.`
-            : "")
+            : "") +
+          (defaultsOwn ? `\n\nDefault tiers unaffected (own models list wins).` : "")
         const confirmed = await dialog.confirm({ title: "Delete tier", message })
         if (!confirmed) continue
         await apply(loaded, (doc) => {
@@ -399,13 +411,46 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
   const refKeysOf = (list: readonly string[]): Set<string> =>
     new Set(list.map((m) => (parseRef(m) ? refKey(parseRef(m)!) : m)))
 
-  const showAgentTier = async (agentName: string, index: number): Promise<void> => {
+  // A ladder is an ordered list of tier entries: an agent's `tiers` or the
+  // top-level `defaultTiers`. The entry and list editors only go through this
+  // descriptor, so both surfaces share one implementation.
+  type Ladder = {
+    label: string
+    prefix: string
+    addValue: string
+    removeLabel: string
+    get: (doc: ConfigDocument) => any[] | undefined
+    ensure: (doc: ConfigDocument) => any[]
+  }
+
+  const agentLadder = (name: string): Ladder => ({
+    label: `Agent: ${name}`,
+    prefix: "agentTier",
+    addValue: "__add_agent_tier__",
+    removeLabel: "Remove this tier from agent…",
+    get: (doc) => doc.agents?.[name]?.tiers,
+    ensure: (doc) => {
+      const agent = ((doc.agents ??= {})[name] ??= {})
+      return (agent.tiers ??= [])
+    },
+  })
+
+  const defaultLadder: Ladder = {
+    label: "Default tiers",
+    prefix: "defaultTier",
+    addValue: "__add_default_tier__",
+    removeLabel: "Remove this tier from the defaults…",
+    get: (doc) => doc.defaultTiers,
+    ensure: (doc) => (doc.defaultTiers ??= []),
+  }
+
+  const showLadderEntry = async (ladder: Ladder, index: number): Promise<void> => {
     let pendingMove: { listKey: "models" | "addModels"; ref: string; dir: -1 | 1 } | undefined
     let currentValue: string | undefined
     while (true) {
       const loaded = await loadFresh()
       if (!loaded) return
-      const entry = loaded.doc.agents?.[agentName]?.tiers?.[index]
+      const entry = ladder.get(loaded.doc)?.[index]
       if (!entry) return
       const topName = agentEntryName(entry, index)
       const topTier = loaded.doc.tiers?.[topName]
@@ -421,7 +466,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       // Any write to a string entry materializes it as {name, ...} first, so
       // props/lists have somewhere to live; display reads use the raw entry.
       const entryOf = (doc: ConfigDocument) => {
-        const list = doc.agents?.[agentName]?.tiers
+        const list = ladder.get(doc)
         if (!list || index >= list.length) return undefined
         if (typeof list[index] === "string") list[index] = { name: list[index] }
         return list[index]
@@ -429,34 +474,34 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       const applyMove = async (listKey: "models" | "addModels", ref: string, dir: -1 | 1) => {
         await apply(loaded, (doc) => {
           const target = entryOf(doc)
-          if (!target) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+          if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
           const list: string[] = target[listKey] ?? []
           if (!moveInList(list, ref, dir))
             return fail(
-              `Model ${ref} cannot move ${dir < 0 ? "up" : "down"} (${listKey}) for ${agentName} tier "${topName}".`,
+              `Model ${ref} cannot move ${dir < 0 ? "up" : "down"} (${listKey}) for ${ladder.label} tier "${topName}".`,
             )
           target[listKey] = list
-          return ok(`Moved ${ref} ${dir < 0 ? "up" : "down"} (${listKey}) for ${agentName} tier "${topName}".`)
+          return ok(`Moved ${ref} ${dir < 0 ? "up" : "down"} (${listKey}) for ${ladder.label} tier "${topName}".`)
         })
       }
       const saveProp = async (field: TierPropField, value: string | number | boolean | undefined) => {
         await apply(loaded, (doc) => {
           const t = entryOf(doc)
-          if (!t) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+          if (!t) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
           if (value === undefined) delete (t as any)[field]
           else (t as any)[field] = value
           return ok(
             value === undefined
-              ? `Cleared ${field} for ${agentName} tier "${topName}".`
-              : `Set ${field} to ${value} for ${agentName} tier "${topName}".`,
+              ? `Cleared ${field} for ${ladder.label} tier "${topName}".`
+              : `Set ${field} to ${value} for ${ladder.label} tier "${topName}".`,
           )
         })
       }
 
       const sel = await dialog.select({
         title: hasOwn
-          ? `${agentName} · ${topName} — own models win (${own.length})`
-          : `${agentName} · ${topName} — no own models: inherits top-level tier "${topName}"`,
+          ? `${ladder.label} · ${topName} — own models win (${own.length})`
+          : `${ladder.label} · ${topName} — no own models: inherits top-level tier "${topName}"`,
         ...(currentValue ? { current: currentValue } : {}),
         options: [
           ...own.map((m: string) => ({ title: m, value: `own:${m}`, category: "Own models" })),
@@ -471,7 +516,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           { title: tierPropLabel("cooldownSeconds", entry, topTier), value: "prop:cooldownSeconds" },
           { title: tierPropLabel("disabled", entry, topTier), value: "prop:disabled" },
           { title: "Add model…", value: "__add_model__" },
-          { title: "Remove this tier from agent…", value: "__remove_agent_tier__" },
+          { title: ladder.removeLabel, value: "__remove_ladder_tier__" },
         ],
         actions: moveShortcutActions((value, dir) => {
           const [kind, ...restParts] = value.split(":")
@@ -499,13 +544,13 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         if (ref === undefined) continue
         await apply(loaded, (doc) => {
           const target = entryOf(doc)
-          if (!target) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+          if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
           // Schema semantics (resolveTiers): a non-empty own models list
           // wins outright, so adds go there. With no own list the tier
           // keeps inheriting and adds go to addModels (appended after
           // skipModels) — inherited values are never materialized.
           if (parseModels(target.models).length > 0) {
-            return addModelToList((target.models ??= []), ref, `${agentName}'s own models for "${topName}"`)
+            return addModelToList((target.models ??= []), ref, `${ladder.label}'s own models for "${topName}"`)
           }
           const parsed = parseRef(ref)
           if (!parsed) return fail(`"${ref}" is not a valid model reference (provider/model[#variant]).`)
@@ -516,23 +561,25 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
             if (p && !targetSkip.has(refKey(p))) resolved.add(refKey(p))
           }
           if (resolved.has(refKey(parsed))) {
-            return fail(`Model ${ref} is already in this agent tier's resolved list.`)
+            return fail(`Model ${ref} is already in this tier's resolved list.`)
           }
           ;(target.addModels ??= []).push(ref)
-          return ok(`Added ${ref} (addModels) for ${agentName} tier "${topName}".`)
+          return ok(`Added ${ref} (addModels) for ${ladder.label} tier "${topName}".`)
         })
         continue
       }
 
-      if (sel === "__remove_agent_tier__") {
+      if (sel === "__remove_ladder_tier__") {
         const confirmed = await dialog.confirm({
-          title: "Remove tier from agent",
-          message: `Remove tier "${topName}" from agent ${agentName}'s ladder?`,
+          title: "Remove tier",
+          message: `Remove tier "${topName}" from ${ladder.label}?`,
         })
         if (!confirmed) continue
         await apply(loaded, (doc) => {
-          doc.agents[agentName].tiers.splice(index, 1)
-          return ok(`Removed tier "${topName}" from ${agentName}.`)
+          const list = ladder.get(doc)
+          if (!list) return fail(`${ladder.label} no longer exists.`)
+          list.splice(index, 1)
+          return ok(`Removed tier "${topName}" from ${ladder.label}.`)
         })
         return
       }
@@ -555,14 +602,14 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         if (!confirmed) return
         await apply(loaded, (doc) => {
           const target = entryOf(doc)
-          if (!target) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+          if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
           const list: string[] = target[listKey] ?? []
           const at = list.indexOf(ref)
           if (at < 0) return fail(`Model ${ref} is no longer in ${listKey} for this tier.`)
           list.splice(at, 1)
           if (list.length === 0) delete target[listKey]
           else target[listKey] = list
-          return ok(`Removed ${ref} (${listKey}) for ${agentName} tier "${topName}".`)
+          return ok(`Removed ${ref} (${listKey}) for ${ladder.label} tier "${topName}".`)
         })
       }
 
@@ -570,7 +617,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         await removeFrom(
           "models",
           "Remove own model",
-          `Remove ${ref} from ${agentName}'s own models for "${topName}"?` +
+          `Remove ${ref} from ${ladder.label}'s own models for "${topName}"?` +
             (own.length === 1
               ? `\n\nThis is the last own model — afterwards this tier inherits the top-level models again.`
               : ""),
@@ -579,57 +626,53 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         await removeFrom(
           "addModels",
           "Remove added model",
-          `Remove ${ref} from ${agentName}'s addModels for "${topName}"?`,
+          `Remove ${ref} from ${ladder.label}'s addModels for "${topName}"?`,
         )()
       } else if (kind === "skipped") {
         await removeFrom(
           "skipModels",
           "Stop skipping model",
-          `Stop skipping ${ref} for ${agentName} in tier "${topName}"? It will come back from the inherited list.`,
+          `Stop skipping ${ref} for ${ladder.label} in tier "${topName}"? It will come back from the inherited list.`,
         )()
       } else if (kind === "inherited") {
         const confirmed = await dialog.confirm({
           title: "Skip inherited model",
-          message: `Skip ${ref} for ${agentName} in tier "${topName}"? This adds it to skipModels; the top-level tier is unchanged.`,
+          message: `Skip ${ref} for ${ladder.label} in tier "${topName}"? This adds it to skipModels; the top-level tier is unchanged.`,
         })
         if (confirmed) {
           await apply(loaded, (doc) => {
             const target = entryOf(doc)
-            if (!target) return fail(`Agent "${agentName}" tier ${index + 1} no longer exists.`)
+            if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
             const list: string[] = (target.skipModels ??= [])
             if (!list.includes(ref)) list.push(ref)
-            return ok(`Skipping ${ref} for ${agentName} tier "${topName}".`)
+            return ok(`Skipping ${ref} for ${ladder.label} tier "${topName}".`)
           })
         }
       }
     }
   }
 
-  const showAgent = async (agentName: string): Promise<void> => {
+  const showLadder = async (ladder: Ladder, agentName?: string): Promise<void> => {
     let pendingMove: { at: number; dir: -1 | 1 } | undefined
     let currentValue: string | undefined
     while (true) {
       const loaded = await loadFresh()
       if (!loaded) return
-      const agent = loaded.doc.agents?.[agentName]
-      if (!agent) return
-      const entries: any[] = agent.tiers ?? []
+      const entries: any[] = ladder.get(loaded.doc) ?? []
       const applyTierMove = async (at: number, dir: -1 | 1) => {
         await apply(loaded, (doc) => {
-          const target = doc.agents?.[agentName]
-          if (!target) return fail(`Agent "${agentName}" no longer exists.`)
-          const tiers: any[] = target.tiers ?? []
+          const tiers = ladder.get(doc)
+          if (!tiers) return fail(`${ladder.label} no longer exists.`)
           const to = at + dir
           if (at < 0 || to < 0 || to >= tiers.length)
-            return fail(`Tier ${at + 1} cannot move ${dir < 0 ? "up" : "down"} for ${agentName}.`)
+            return fail(`Tier ${at + 1} cannot move ${dir < 0 ? "up" : "down"} for ${ladder.label}.`)
           const tierName = agentEntryName(tiers[at], at)
           ;[tiers[at], tiers[to]] = [tiers[to], tiers[at]]
-          target.tiers = tiers
-          return ok(`Moved tier "${tierName}" ${dir < 0 ? "up" : "down"} for ${agentName}.`)
+          return ok(`Moved tier "${tierName}" ${dir < 0 ? "up" : "down"} for ${ladder.label}.`)
         })
       }
       const sel = await dialog.select({
-        title: `Agent: ${agentName}`,
+        title: ladder.label,
         ...(currentValue ? { current: currentValue } : {}),
         options: [
           ...entries.map((entry, i) => {
@@ -637,15 +680,16 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
             const ownCount = parseModels(entry?.models).length
             return {
               title: ownCount > 0 ? `${name} — own models: ${ownCount}` : `${name} — inherits top-level`,
-              value: `agentTier:${i}`,
+              value: `${ladder.prefix}:${i}`,
             }
           }),
-          { title: "Add tier reference…", value: "__add_agent_tier__" },
+          { title: "Add tier reference…", value: ladder.addValue },
+          ...(agentName ? [{ title: "Delete agent…", value: "__delete_agent__" }] : []),
         ],
         actions: moveShortcutActions(
           (value, dir) => {
-            if (!value.startsWith("agentTier:")) return
-            pendingMove = { at: Number(value.slice("agentTier:".length)), dir }
+            if (!value.startsWith(`${ladder.prefix}:`)) return
+            pendingMove = { at: Number(value.slice(ladder.prefix.length + 1)), dir }
             dialog.clear()
           },
           "Move tier up",
@@ -657,52 +701,94 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         if (!pendingMove) return
         const { at, dir } = pendingMove
         pendingMove = undefined
-        if (at + dir >= 0 && at + dir < entries.length) currentValue = `agentTier:${at + dir}`
+        if (at + dir >= 0 && at + dir < entries.length) currentValue = `${ladder.prefix}:${at + dir}`
         await applyTierMove(at, dir)
         continue
       }
 
-      if (sel === "__add_agent_tier__") {
+      if (sel === ladder.addValue) {
         const inLadder = new Set(entries.map((e, i) => agentEntryName(e, i)))
         const candidates = Object.keys(loaded.doc.tiers ?? {}).filter((n) => !inLadder.has(n.trim()))
         if (!candidates.length) {
-          toast.show({ message: `No top-level tiers left to add to ${agentName}.`, variant: "warning" })
+          toast.show({ message: `No top-level tiers left to add to ${ladder.label}.`, variant: "warning" })
           continue
         }
         const picked = await dialog.select({
-          title: `Add tier to ${agentName}`,
+          title: `Add tier to ${ladder.label}`,
           options: candidates.map((n) => ({ title: n, value: n })),
         })
         if (picked === undefined) continue
         await apply(loaded, (doc) => {
-          const target = doc.agents[agentName]
-          ;(target.tiers ??= []).push({ name: picked })
-          return ok(`Added tier "${picked}" to ${agentName}.`)
+          ladder.ensure(doc).push({ name: picked })
+          return ok(`Added tier "${picked}" to ${ladder.label}.`)
         })
         continue
       }
 
-      if (sel.startsWith("agentTier:")) {
-        await showAgentTier(agentName, Number(sel.slice("agentTier:".length)))
+      if (sel === "__delete_agent__" && agentName) {
+        const defaults = loaded.doc.defaultTiers ?? []
+        const message =
+          `Delete agent "${agentName}"?\n\n` +
+          (defaults.length
+            ? `It will then inherit the default tiers (${defaults.length} entr${defaults.length === 1 ? "y" : "ies"}).`
+            : `No default tiers are configured, so the plugin will ignore this agent.`)
+        const confirmed = await dialog.confirm({ title: "Delete agent", message })
+        if (!confirmed) continue
+        await apply(loaded, (doc) => {
+          delete doc.agents[agentName]
+          return ok(`Deleted agent "${agentName}".`)
+        })
+        return
+      }
+
+      if (typeof sel === "string" && sel.startsWith(`${ladder.prefix}:`)) {
+        await showLadderEntry(ladder, Number(sel.slice(ladder.prefix.length + 1)))
       }
     }
   }
+
+  const showAgent = (agentName: string): Promise<void> => showLadder(agentLadder(agentName), agentName)
 
   const showAgents = async (): Promise<void> => {
     while (true) {
       const loaded = await loadFresh()
       if (!loaded) return
       const names = Object.keys(loaded.doc.agents ?? {})
-      if (!names.length) {
-        toast.show({ message: "No agents configured in agent-model-pool config file.", variant: "warning" })
-        return
-      }
       const sel = await dialog.select({
-        title: "Agents",
-        options: names.map((n) => ({ title: n, value: `agent:${n}` })),
+        title: names.length ? "Agents" : "Agents — no agents configured yet",
+        options: [
+          ...names.map((n) => ({ title: n, value: `agent:${n}` })),
+          { title: "Add agent…", value: "__add_agent__" },
+        ],
       })
       if (sel === undefined) return
-      if (sel.startsWith("agent:")) await showAgent(sel.slice("agent:".length))
+
+      if (sel === "__add_agent__") {
+        const entered = await dialog.prompt({
+          title: "New agent",
+          description:
+            "Agent name. An empty tier ladder means the plugin ignores this agent; add tier references from the agent view to enable it.",
+          placeholder: "e.g. build",
+        })
+        if (entered === undefined) continue
+        const name = entered.trim()
+        if (!name) {
+          toast.show({ message: "Agent name must not be empty.", variant: "error" })
+          continue
+        }
+        if (Object.keys(loaded.doc.agents ?? {}).some((n) => n.trim() === name)) {
+          toast.show({ message: `An agent named "${name}" already exists.`, variant: "error" })
+          continue
+        }
+        await apply(loaded, (doc) => {
+          ;(doc.agents ??= {})[name] = { tiers: [] }
+          return ok(`Added agent "${name}". Add tier references to enable it.`)
+        })
+        await showAgent(name)
+        continue
+      }
+
+      if (typeof sel === "string" && sel.startsWith("agent:")) await showAgent(sel.slice("agent:".length))
     }
   }
 
@@ -711,6 +797,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       const loaded = await loadFresh()
       if (!loaded) return
       const tiers = loaded.doc.tiers ?? {}
+      const defaultCount = (loaded.doc.defaultTiers ?? []).length
       const sel = await dialog.select({
         title: "Model pool tiers",
         options: [
@@ -719,6 +806,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
             value: `tier:${name}`,
           })),
           { title: "Add tier…", value: "__add_tier__" },
+          { title: `Default tiers… (${defaultCount || "none"})`, value: "__defaults__" },
           { title: "Agents…", value: "__agents__" },
         ],
       })
@@ -740,6 +828,11 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           ;(doc.tiers ??= {})[name] = { models: [] }
           return ok(`Added tier "${name}". Add models to it from the tier view.`)
         })
+        continue
+      }
+
+      if (sel === "__defaults__") {
+        await showLadder(defaultLadder)
         continue
       }
 

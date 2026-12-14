@@ -31,6 +31,7 @@ import {
   type PluginOptions,
   type Ref,
   type ResolvedTier,
+  type TierConfig,
 } from "./pool"
 
 type SessionInfo = {
@@ -127,22 +128,24 @@ export default Plugin.define({
     let options = loadOptions()
 
     const warnInvalidOptions = (opts: PluginOptions) => {
-      for (const [agentName, agent] of Object.entries(opts.agents ?? {})) {
-        for (const [index, tier] of (agent.tiers ?? []).entries()) {
+      const check = (label: string, tiers: readonly (TierConfig | string)[] | undefined) => {
+        for (const [index, tier] of (tiers ?? []).entries()) {
           if (typeof tier === "string") continue // shorthand for {name}: no own props to warn about
           const name = tier.name?.trim() || `tier${index + 1}`
           const base = opts.tiers?.[name]
           const startFrom = tier.startFrom !== undefined ? tier.startFrom : base?.startFrom
           if (startFrom !== undefined && startFrom !== "random" && startFrom !== "first") {
-            warn(`invalid startFrom "${startFrom}" for ${agentName} tier ${index}; using random`)
+            warn(`invalid startFrom "${startFrom}" for ${label} tier ${index}; using random`)
           }
           const cooldownSeconds =
             tier.cooldownSeconds !== undefined ? tier.cooldownSeconds : base?.cooldownSeconds
           if (cooldownSeconds !== undefined && validCooldown(cooldownSeconds) === undefined) {
-            warn(`invalid cooldownSeconds for ${agentName} tier ${index}; ignoring it`)
+            warn(`invalid cooldownSeconds for ${label} tier ${index}; ignoring it`)
           }
         }
       }
+      for (const [agentName, agent] of Object.entries(opts.agents ?? {})) check(agentName, agent.tiers)
+      check("defaultTiers", opts.defaultTiers)
     }
 
     warnInvalidOptions(options)
@@ -277,10 +280,11 @@ export default Plugin.define({
       return session?.parentID ? session : undefined
     }
 
+    // Raw config: `disabled` is kept distinct from absence so callers can
+    // ignore a disabled agent while an absent one inherits defaultTiers.
     const agentConfig = (agent: string | undefined): AgentConfig | undefined => {
       if (!agent) return
-      const config = options.agents?.[agent]
-      return config && config.disabled !== true ? config : undefined
+      return options.agents?.[agent]
     }
 
     const pick = async (
@@ -326,11 +330,11 @@ export default Plugin.define({
     const buildPlan = async (
       session: SessionInfo,
       agentName: string,
-      agent: AgentConfig,
+      agent: AgentConfig | undefined,
       fresh: boolean,
     ): Promise<Plan | undefined> => {
       const sessionID = session.id
-      const tiers = resolveTiers(agent, options.tiers)
+      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
       if (!tiers.length) return
 
       const now = Date.now()
@@ -404,8 +408,9 @@ export default Plugin.define({
       // session.created and prompt admission can race; build once per session.
       const inflight = building.get(session.id)
       if (inflight) return inflight
+      if (!session.agent) return
       const agent = agentConfig(session.agent)
-      if (!agent) return
+      if (agent?.disabled === true) return
       const promise = (async () => {
         const freshValue = fresh ?? (await isFirstPrompt(session.id))
         const plan = await buildPlan(session, String(session.agent), agent, freshValue)
@@ -468,8 +473,12 @@ export default Plugin.define({
       }
       // Session-based: only child sessions get prompt-time actions.
       if (!session.parentID) return
+      if (!session.agent) {
+        plans.delete(sessionID)
+        return
+      }
       const agent = agentConfig(session.agent)
-      if (!agent) {
+      if (agent?.disabled === true) {
         plans.delete(sessionID)
         return
       }
@@ -479,7 +488,7 @@ export default Plugin.define({
 
       const plan = await ensurePlan(session)
       if (!plan) return
-      const tiers = resolveTiers(agent, options.tiers)
+      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
       const currentTier = tiers[plan.tierIndex]
       if (!currentTier || currentTier.name !== plan.tierName) {
         plans.delete(sessionID)
@@ -520,10 +529,10 @@ export default Plugin.define({
 
     const planForRetry = async (
       agentName: string,
-      agent: AgentConfig,
+      agent: AgentConfig | undefined,
       failed: Ref,
     ): Promise<Plan | undefined> => {
-      const tiers = resolveTiers(agent, options.tiers)
+      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
       if (!tiers.length) return
 
       const now = Date.now()
@@ -670,12 +679,12 @@ export default Plugin.define({
       const existing = plans.get(sessionID)
       if (existing) {
         const agent = agentConfig(existing.agent)
-        if (!agent) {
+        if (agent?.disabled === true) {
           plans.delete(sessionID)
-          note(`failure switch declined session=${sessionID} reason=agent-not-configured agent=${existing.agent}`)
+          note(`failure switch declined session=${sessionID} reason=agent-disabled agent=${existing.agent}`)
           return
         }
-        const tiers = resolveTiers(agent, options.tiers)
+        const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
         if (tiers[existing.tierIndex]?.name !== existing.tierName) {
           plans.delete(sessionID)
           note(`failure switch declined session=${sessionID} reason=tier-changed agent=${existing.agent}`)
@@ -690,8 +699,12 @@ export default Plugin.define({
         note(`failure switch declined session=${sessionID} reason=no-session-model`)
         return
       }
-      if (!agentName || !agent) {
-        note(`failure switch declined session=${sessionID} reason=agent-not-configured agent=${agentName ?? "-"}`)
+      if (!agentName) {
+        note(`failure switch declined session=${sessionID} reason=agent-not-configured agent=-`)
+        return
+      }
+      if (agent?.disabled === true) {
+        note(`failure switch declined session=${sessionID} reason=agent-disabled agent=${agentName}`)
         return
       }
       const plan = await planForRetry(agentName, agent, session.model)
@@ -710,8 +723,8 @@ export default Plugin.define({
       const plan = await planForFailedSession(sessionID)
       if (!plan) return
       const agent = agentConfig(plan.agent)
-      if (!agent) return
-      const tiers = resolveTiers(agent, options.tiers)
+      if (agent?.disabled === true) return
+      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
       note(
         `${reason} session=${sessionID} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
       )
@@ -772,9 +785,15 @@ export default Plugin.define({
         }
         const agentName = session.agent ?? (event.agent ? String(event.agent) : undefined)
         const agent = agentConfig(agentName)
-        if (!agent) {
+        if (!agentName) {
           note(
-            `retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=${agentName ?? "-"}`,
+            `retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=-`,
+          )
+          return
+        }
+        if (agent?.disabled === true) {
+          note(
+            `retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${agentName}`,
           )
           return
         }
@@ -798,10 +817,10 @@ export default Plugin.define({
         const session = await getSession(sessionID)
         if (session?.agent && session.agent !== plan.agent) {
           const agent = agentConfig(session.agent)
-          if (!agent) {
+          if (agent?.disabled === true) {
             plans.delete(sessionID)
             note(
-              `retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=${session.agent}`,
+              `retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${session.agent}`,
             )
             return
           }
@@ -826,12 +845,12 @@ export default Plugin.define({
       }
 
       const agent = agentConfig(plan.agent)
-      if (!agent) {
+      if (agent?.disabled === true) {
         plans.delete(sessionID)
-        note(`retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=${plan.agent}`)
+        note(`retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${plan.agent}`)
         return
       }
-      const tiers = resolveTiers(agent, options.tiers)
+      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
       if (tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
         note(
@@ -865,8 +884,12 @@ export default Plugin.define({
       const plan = plans.get(sessionID)
       if (!plan) return
       const agent = agentConfig(plan.agent)
-      const tiers = agent ? resolveTiers(agent, options.tiers) : []
-      if (!agent || tiers[plan.tierIndex]?.name !== plan.tierName) {
+      if (agent?.disabled === true) {
+        plans.delete(sessionID)
+        return
+      }
+      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
+      if (tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
         return
       }
@@ -887,8 +910,12 @@ export default Plugin.define({
       const plan = plans.get(sessionID)
       if (!plan?.probing) return
       const agent = agentConfig(plan.agent)
-      const tiers = agent ? resolveTiers(agent, options.tiers) : []
-      if (!agent || tiers[plan.tierIndex]?.name !== plan.tierName) {
+      if (agent?.disabled === true) {
+        plans.delete(sessionID)
+        return
+      }
+      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
+      if (tiers[plan.tierIndex]?.name !== plan.tierName) {
         plans.delete(sessionID)
         return
       }
@@ -915,8 +942,8 @@ export default Plugin.define({
       const plan = plans.get(sessionID)
       if (!plan || sameModel(plan.current, ref)) return
       const agent = agentConfig(plan.agent)
-      if (!agent) return
-      const tiers = resolveTiers(agent, options.tiers)
+      if (agent?.disabled === true) return
+      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
       if (!tiers.length) return
       const at = findTier(tiers, ref)
       const tierIndex = at < 0 ? 0 : at

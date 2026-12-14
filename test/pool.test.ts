@@ -178,6 +178,27 @@ describe("resolveTiers", () => {
     )
     expect(tiers.map((tier) => tier.name)).toEqual(["free", "paid", "solo"])
   })
+
+  test("an absent agent inherits defaultTiers", () => {
+    const top = { free: { models: ["a/x"] } }
+    const tiers = resolveTiers(undefined, top, ["free", { name: "paid", models: ["b/y"] }])
+    expect(tiers.map((tier) => tier.name)).toEqual(["free", "paid"])
+    expect(tiers[0].models.map((ref) => ref.id)).toEqual(["x"])
+    expect(tiers[1].models.map((ref) => ref.id)).toEqual(["y"])
+  })
+
+  test("an absent agent without defaultTiers resolves to no tiers", () => {
+    expect(resolveTiers(undefined)).toEqual([])
+    expect(resolveTiers(undefined, { free: { models: ["a/x"] } })).toEqual([])
+  })
+
+  test("a present agent never inherits defaultTiers; an explicit empty list opts out", () => {
+    const top = { free: { models: ["a/x"] } }
+    const defaults = ["free"]
+    expect(resolveTiers({ tiers: [] }, top, defaults)).toEqual([])
+    expect(resolveTiers({}, top, defaults)).toEqual([])
+    expect(resolveTiers({ tiers: ["free"] }, top, defaults).map((tier) => tier.name)).toEqual(["free"])
+  })
 })
 
 describe("tierCandidates", () => {

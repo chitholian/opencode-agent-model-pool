@@ -38,6 +38,9 @@ export type AgentConfig = {
 export type PluginOptions = {
   // Re-usable tiers keyed by name; an agent tier matching a key inherits it.
   tiers?: Record<string, TierConfig>
+  // Ladder inherited by agents absent from `agents` (an agent listed there
+  // uses only its own tiers; an explicit empty list opts out).
+  defaultTiers?: readonly (TierConfig | string)[]
   agents?: Record<string, AgentConfig>
 }
 
@@ -110,11 +113,14 @@ export const validCooldown = (value: unknown): number | undefined =>
 // An agent tier inherits the top-level tier with the same name: agent props
 // win when defined, except models — a non-empty agent models list wins,
 // empty/undefined inherits. skipModels then removes, addModels appends.
+// An absent agent (undefined) inherits defaultTiers; a present agent uses
+// only its own list, so `tiers: []` opts out of the defaults.
 export const resolveTiers = (
   agent: AgentConfig | undefined,
   topTiers?: Record<string, TierConfig>,
+  defaultTiers?: readonly (TierConfig | string)[],
 ): ResolvedTier[] =>
-  (agent?.tiers ?? [])
+  (agent === undefined ? defaultTiers ?? [] : agent.tiers ?? [])
     .map((rawTier, index) => {
       const tier: TierConfig = typeof rawTier === "string" ? { name: rawTier } : rawTier
       const name = tier.name?.trim() || `tier${index + 1}`
