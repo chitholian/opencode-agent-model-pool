@@ -64,6 +64,19 @@ export default Plugin.define({
   async setup(ctx) {
     const plans = new Map<string, Plan>()
     const building = new Map<string, Promise<Plan | undefined>>()
+    // Serialize plan mutations and model switches per session so a manual
+    // switch and an in-flight build/failure advance cannot overwrite each other.
+    const sessionLocks = new Map<string, Promise<unknown>>()
+    const withSessionLock = <T>(sessionID: string, fn: () => Promise<T> | T): Promise<T> => {
+      const prev = sessionLocks.get(sessionID) ?? Promise.resolve()
+      const run = prev.catch(() => {}).then(fn)
+      const tail = run.catch(() => {})
+      sessionLocks.set(sessionID, tail)
+      void tail.then(() => {
+        if (sessionLocks.get(sessionID) === tail) sessionLocks.delete(sessionID)
+      })
+      return run
+    }
     // Plugin-initiated switches, so session.model.selected can tell them
     // apart from manual (user/API) selections.
     const expected = new Set<string>()
@@ -84,10 +97,8 @@ export default Plugin.define({
 
     // Server ctx has no ui.toast: bridge switch toasts to the ./tui
     // companion over RPC. Missing/failing rpc must never break switching.
+    // Registration happens below once the switchModel handler exists.
     let switchRpc: { events: { emit: (...args: any[]) => Promise<void> } } | undefined
-    try {
-      switchRpc = (await ctx.rpc?.register(SwitchToast, {})) as typeof switchRpc
-    } catch {}
 
     // Fire-and-forget: a toast failure (or no TUI subscribed) is dropped
     // silently and never blocks or breaks the model switch.
@@ -407,7 +418,10 @@ export default Plugin.define({
       return
     }
 
-    const ensurePlan = async (session: SessionInfo, fresh?: boolean): Promise<Plan | undefined> => {
+    const ensurePlanUnlocked = async (
+      session: SessionInfo,
+      fresh?: boolean,
+    ): Promise<Plan | undefined> => {
       const existing = plans.get(session.id)
       if (existing) return existing
       // session.created and prompt admission can race; build once per session.
@@ -429,6 +443,9 @@ export default Plugin.define({
         building.delete(session.id)
       }
     }
+
+    const ensurePlan = (session: SessionInfo, fresh?: boolean): Promise<Plan | undefined> =>
+      withSessionLock(session.id, () => ensurePlanUnlocked(session, fresh))
 
     const syncModel = async (session: SessionInfo, plan: Plan) => {
       if (!session.model || sameModel(plan.current, session.model)) return
@@ -471,62 +488,64 @@ export default Plugin.define({
     const onPrompt = async (event: any) => {
       const sessionID = event?.sessionID ? String(event.sessionID) : ""
       if (!sessionID) return
-      const session = await getSession(sessionID)
-      if (!session) {
-        plans.delete(sessionID)
-        return
-      }
-      // Session-based: only child sessions get prompt-time actions.
-      if (!session.parentID) return
-      if (!session.agent) {
-        plans.delete(sessionID)
-        return
-      }
-      const agent = agentConfig(session.agent)
-      if (agent?.disabled === true) {
-        plans.delete(sessionID)
-        return
-      }
-      // Agent switched mid-session: drop the stale plan, rebuild below.
-      const stale = plans.get(sessionID)
-      if (stale && session.agent && stale.agent !== session.agent) plans.delete(sessionID)
+      await withSessionLock(sessionID, async () => {
+        const session = await getSession(sessionID)
+        if (!session) {
+          plans.delete(sessionID)
+          return
+        }
+        // Session-based: only child sessions get prompt-time actions.
+        if (!session.parentID) return
+        if (!session.agent) {
+          plans.delete(sessionID)
+          return
+        }
+        const agent = agentConfig(session.agent)
+        if (agent?.disabled === true) {
+          plans.delete(sessionID)
+          return
+        }
+        // Agent switched mid-session: drop the stale plan, rebuild below.
+        const stale = plans.get(sessionID)
+        if (stale && session.agent && stale.agent !== session.agent) plans.delete(sessionID)
 
-      const plan = await ensurePlan(session)
-      if (!plan) return
-      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
-      const currentTier = tiers[plan.tierIndex]
-      if (!currentTier || currentTier.name !== plan.tierName) {
-        plans.delete(sessionID)
-        return
-      }
+        const plan = await ensurePlanUnlocked(session)
+        if (!plan) return
+        const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
+        const currentTier = tiers[plan.tierIndex]
+        if (!currentTier || currentTier.name !== plan.tierName) {
+          plans.delete(sessionID)
+          return
+        }
 
-      await syncModel(session, plan)
-      if (plan.tierIndex === 0) return
+        await syncModel(session, plan)
+        if (plan.tierIndex === 0 || plan.sticky) return
 
-      // Return down only to a lower tier carrying its own cooldown > 0
-      // whose cooldown has expired. Zero-cooldown tiers are re-entered
-      // solely by wrap-around on exhaustion.
-      const now = Date.now()
-      const circuits = await readCircuits(plan.agent, tiers)
-      const target = eligibleReturnTier(tiers, plan.tierIndex, circuits, now)
-      if (target === undefined) return
-      const targetTier = tiers[target]
-      const probing = circuitHalfOpen({ openUntil: circuits[target] }, now)
-      const candidates = tierCandidates(targetTier)
-      const picked = await pick(sessionID, plan.agent, candidates, 0)
-      if (!picked) return
-      if (probing) await reserveTier(plan.agent, targetTier)
-      plans.set(sessionID, makePlan({
-        agent: plan.agent,
-        tierIndex: target,
-        tierName: targetTier.name,
-        candidates,
-        cursor: picked.next,
-        current: picked.ref,
-        probing,
-        cycleStart: target,
-      }))
-      log(`${currentTier.name} -> ${targetTier.name}${probing ? " probe" : ""} agent=${plan.agent} model=${refKey(picked.ref)}`)
+        // Return down only to a lower tier carrying its own cooldown > 0
+        // whose cooldown has expired. Zero-cooldown tiers are re-entered
+        // solely by wrap-around on exhaustion.
+        const now = Date.now()
+        const circuits = await readCircuits(plan.agent, tiers)
+        const target = eligibleReturnTier(tiers, plan.tierIndex, circuits, now)
+        if (target === undefined) return
+        const targetTier = tiers[target]
+        const probing = circuitHalfOpen({ openUntil: circuits[target] }, now)
+        const candidates = tierCandidates(targetTier)
+        const picked = await pick(sessionID, plan.agent, candidates, 0)
+        if (!picked) return
+        if (probing) await reserveTier(plan.agent, targetTier)
+        plans.set(sessionID, makePlan({
+          agent: plan.agent,
+          tierIndex: target,
+          tierName: targetTier.name,
+          candidates,
+          cursor: picked.next,
+          current: picked.ref,
+          probing,
+          cycleStart: target,
+        }))
+        log(`${currentTier.name} -> ${targetTier.name}${probing ? " probe" : ""} agent=${plan.agent} model=${refKey(picked.ref)}`)
+      })
     }
 
     const planForRetry = async (
@@ -581,12 +600,17 @@ export default Plugin.define({
     // failed) so the anti-loop ladder applies everywhere. Random tiers
     // re-draw from the models that have not consecutively failed; first
     // tiers keep walking their candidate order from the cursor.
+    // Callers hold the session lock.
     const advanceAfterFailure = async (
       sessionID: string,
       plan: Plan,
       tiers: readonly ResolvedTier[],
       cause: string,
     ): Promise<Ref | undefined> => {
+      if (plans.get(sessionID) !== plan) {
+        log(`failure switch declined session=${sessionID} reason=plan-changed`)
+        return
+      }
       const failedRef = plan.current
       const startTier = plan.tierIndex
       let probing = plan.probing
@@ -717,20 +741,22 @@ export default Plugin.define({
     }
 
     const switchAfterFailure = async (sessionID: string, reason: string, cause: string = reason) => {
-      const plan = await planForFailedSession(sessionID)
-      if (!plan) return
-      const agent = agentConfig(plan.agent)
-      if (agent?.disabled === true) return
-      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
-      log(
-        `${reason} session=${sessionID} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
-      )
-      const found = await advanceAfterFailure(sessionID, plan, tiers, cause)
-      if (found) {
-        log(`${reason} fallback session=${sessionID} agent=${plan.agent} model=${refKey(found)}`)
-      } else {
-        log(`${reason} declined session=${sessionID} reason=no-next-model agent=${plan.agent}`)
-      }
+      await withSessionLock(sessionID, async () => {
+        const plan = await planForFailedSession(sessionID)
+        if (!plan) return
+        const agent = agentConfig(plan.agent)
+        if (agent?.disabled === true) return
+        const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
+        log(
+          `${reason} session=${sessionID} agent=${plan.agent} tier=${plan.tierName} model=${refKey(plan.current)}`,
+        )
+        const found = await advanceAfterFailure(sessionID, plan, tiers, cause)
+        if (found) {
+          log(`${reason} fallback session=${sessionID} agent=${plan.agent} model=${refKey(found)}`)
+        } else {
+          log(`${reason} declined session=${sessionID} reason=no-next-model agent=${plan.agent}`)
+        }
+      })
     }
 
     // step.ended data carries tokens but no parts; fetch the step's parts
@@ -772,51 +798,25 @@ export default Plugin.define({
         return
       }
 
-      let plan = plans.get(sessionID)
-      if (!plan) {
-        const session = await getSession(sessionID)
-        if (!session) {
-          log(`retry declined session=${sessionID} model=${modelDesc} reason=session-not-found`)
-          return
-        }
-        const agentName = session.agent ?? (event.agent ? String(event.agent) : undefined)
-        const agent = agentConfig(agentName)
-        if (!agentName) {
-          log(
-            `retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=-`,
-          )
-          return
-        }
-        if (agent?.disabled === true) {
-          log(
-            `retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${agentName}`,
-          )
-          return
-        }
-        if (session.model && !sameModel(session.model, event.model)) {
-          log(
-            `retry declined session=${sessionID} reason=model-mismatch sessionModel=${refKey(session.model)} eventModel=${modelDesc}`,
-          )
-          return
-        }
-        plan = await planForRetry(String(agentName), agent, event.model)
+      await withSessionLock(sessionID, async () => {
+        let plan = plans.get(sessionID)
         if (!plan) {
-          log(`retry declined session=${sessionID} model=${modelDesc} reason=no-plan`)
-          return
-        }
-        plans.set(sessionID, plan)
-        log(
-          `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing}`,
-        )
-      } else {
-        // Agent switched mid-session: rebuild from the session's current agent.
-        const session = await getSession(sessionID)
-        if (session?.agent && session.agent !== plan.agent) {
-          const agent = agentConfig(session.agent)
-          if (agent?.disabled === true) {
-            plans.delete(sessionID)
+          const session = await getSession(sessionID)
+          if (!session) {
+            log(`retry declined session=${sessionID} model=${modelDesc} reason=session-not-found`)
+            return
+          }
+          const agentName = session.agent ?? (event.agent ? String(event.agent) : undefined)
+          const agent = agentConfig(agentName)
+          if (!agentName) {
             log(
-              `retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${session.agent}`,
+              `retry declined session=${sessionID} model=${modelDesc} reason=agent-not-configured agent=-`,
+            )
+            return
+          }
+          if (agent?.disabled === true) {
+            log(
+              `retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${agentName}`,
             )
             return
           }
@@ -826,52 +826,80 @@ export default Plugin.define({
             )
             return
           }
-          const rebuilt = await planForRetry(session.agent, agent, event.model)
-          if (!rebuilt) {
-            plans.delete(sessionID)
+          plan = await planForRetry(String(agentName), agent, event.model)
+          if (!plan) {
             log(`retry declined session=${sessionID} model=${modelDesc} reason=no-plan`)
             return
           }
-          plan = rebuilt
           plans.set(sessionID, plan)
           log(
-            `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing} reason=agent-change`,
+            `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing}`,
+          )
+        } else {
+          // Agent switched mid-session: rebuild from the session's current agent.
+          const session = await getSession(sessionID)
+          if (session?.agent && session.agent !== plan.agent) {
+            const agent = agentConfig(session.agent)
+            if (agent?.disabled === true) {
+              plans.delete(sessionID)
+              log(
+                `retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${session.agent}`,
+              )
+              return
+            }
+            if (session.model && !sameModel(session.model, event.model)) {
+              log(
+                `retry declined session=${sessionID} reason=model-mismatch sessionModel=${refKey(session.model)} eventModel=${modelDesc}`,
+              )
+              return
+            }
+            const rebuilt = await planForRetry(session.agent, agent, event.model)
+            if (!rebuilt) {
+              plans.delete(sessionID)
+              log(`retry declined session=${sessionID} model=${modelDesc} reason=no-plan`)
+              return
+            }
+            plan = rebuilt
+            plans.set(sessionID, plan)
+            log(
+              `retry plan session=${sessionID} agent=${plan.agent} tier=${plan.tierName} failed=${refKey(plan.current)} probing=${plan.probing} reason=agent-change`,
+            )
+          }
+        }
+
+        const agent = agentConfig(plan.agent)
+        if (agent?.disabled === true) {
+          plans.delete(sessionID)
+          log(`retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${plan.agent}`)
+          return
+        }
+        const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
+        if (tiers[plan.tierIndex]?.name !== plan.tierName) {
+          plans.delete(sessionID)
+          log(
+            `retry declined session=${sessionID} model=${modelDesc} reason=tier-changed agent=${plan.agent} planTier=${plan.tierName}`,
+          )
+          return
+        }
+        if (!sameModel(plan.current, event.model)) {
+          log(
+            `retry declined session=${sessionID} reason=stale-model planModel=${refKey(plan.current)} eventModel=${modelDesc}`,
+          )
+          return
+        }
+
+        log(
+          `retry session=${sessionID} agent=${plan.agent} model=${refKey(plan.current)} tier=${plan.tierName} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
+        )
+
+        const found = await advanceAfterFailure(sessionID, plan, tiers, errorCause(event.error) || "retry")
+        if (found) {
+          event.decision = { retry: true, delay: 0 }
+          log(
+            `${plans.get(sessionID)?.tierName ?? tiers[plan.tierIndex].name} fallback agent=${plan.agent} model=${refKey(found)}`,
           )
         }
-      }
-
-      const agent = agentConfig(plan.agent)
-      if (agent?.disabled === true) {
-        plans.delete(sessionID)
-        log(`retry declined session=${sessionID} model=${modelDesc} reason=agent-disabled agent=${plan.agent}`)
-        return
-      }
-      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
-      if (tiers[plan.tierIndex]?.name !== plan.tierName) {
-        plans.delete(sessionID)
-        log(
-          `retry declined session=${sessionID} model=${modelDesc} reason=tier-changed agent=${plan.agent} planTier=${plan.tierName}`,
-        )
-        return
-      }
-      if (!sameModel(plan.current, event.model)) {
-        log(
-          `retry declined session=${sessionID} reason=stale-model planModel=${refKey(plan.current)} eventModel=${modelDesc}`,
-        )
-        return
-      }
-
-      log(
-        `retry session=${sessionID} agent=${plan.agent} model=${refKey(plan.current)} tier=${plan.tierName} type=${event.error?.type ?? "-"} status=${event.error?.status ?? "-"} message=${String(event.error?.message ?? "").slice(0, 160)}`,
-      )
-
-      const found = await advanceAfterFailure(sessionID, plan, tiers, errorCause(event.error) || "retry")
-      if (found) {
-        event.decision = { retry: true, delay: 0 }
-        log(
-          `${plans.get(sessionID)?.tierName ?? tiers[plan.tierIndex].name} fallback agent=${plan.agent} model=${refKey(found)}`,
-        )
-      }
+      })
     }
 
     // Any successful step ends the failure episode: traversal restarts
@@ -924,10 +952,97 @@ export default Plugin.define({
       }
     }
 
-    // Manual model selection re-anchors the plan: the picked model becomes
+    // Re-anchor a session's plan on a manually picked model: it becomes
     // current in its tier (tier 0 when it belongs to no tier), with a fresh
-    // failure cycle. The plugin's own switches are marked in pick() and
-    // ignored here.
+    // failure cycle and a sticky hold that pins the model until a failure
+    // advances the plan or the agent changes.
+    const anchorPlan = (sessionID: string, agentName: string, ref: Ref) => {
+      const agent = agentConfig(agentName)
+      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
+      if (agent?.disabled === true || !tiers.length) {
+        plans.delete(sessionID)
+        return
+      }
+      const at = findTier(tiers, ref)
+      const tierIndex = at < 0 ? 0 : at
+      const ordered = orderForRetry(tierCandidates(tiers[tierIndex]), ref)
+      plans.set(sessionID, makePlan({
+        agent: agentName,
+        tierIndex,
+        tierName: tiers[tierIndex].name,
+        candidates: ordered.candidates,
+        cursor: ordered.cursor,
+        current: ref,
+        cycleStart: tierIndex,
+        sticky: true,
+      }))
+      log(
+        `manual model selected session=${sessionID} agent=${agentName} tier=${tiers[tierIndex].name} model=${refKey(ref)}`,
+      )
+    }
+
+    // Model selection from the TUI picker: switches a child session directly,
+    // bypassing pick()/circuits, then re-anchors its plan.
+    const applyManualSwitch = async (
+      sessionID: string,
+      ref: Ref,
+    ): Promise<{ ok: boolean; message: string }> => {
+      return withSessionLock(sessionID, async () => {
+        const session = await getSession(sessionID)
+        if (!session) return { ok: false, message: "Session not found." }
+        if (!session.parentID) return { ok: false, message: "Not a subagent session." }
+        const key = `${sessionID}|${refKey(ref)}`
+        expected.add(key)
+        const cleanup = setTimeout(() => expected.delete(key), 2000)
+        ;(cleanup as unknown as { unref?: () => void }).unref?.()
+        try {
+          await ctx.session.switchModel({ sessionID, model: modelRef(ref) })
+        } catch (error) {
+          expected.delete(key)
+          clearTimeout(cleanup)
+          return { ok: false, message: error instanceof Error ? error.message : String(error) }
+        }
+        if (session.agent) anchorPlan(sessionID, session.agent, ref)
+        return { ok: true, message: `Switched ${sessionID} to ${refKey(ref)}.` }
+      })
+    }
+
+    const switchModelHandler = async (
+      input: any,
+    ): Promise<{ ok: boolean; message: string }> => {
+      const invalid = (message: string) => ({ ok: false, message })
+      const bounded = (value: unknown): string | undefined => {
+        if (typeof value !== "string") return
+        const trimmed = value.trim()
+        if (!trimmed || trimmed.length > 256) return
+        return trimmed
+      }
+      if (!input || typeof input !== "object") return invalid("Invalid switch request.")
+      const { sessionID, model } = input as any
+      const cleanSessionID = bounded(sessionID)
+      if (!cleanSessionID) return invalid("Invalid sessionID.")
+      if (!model || typeof model !== "object") return invalid("Invalid model.")
+      const providerID = bounded(model.providerID)
+      if (!providerID || providerID.includes("/") || providerID.includes("#")) {
+        return invalid("Invalid model providerID.")
+      }
+      const id = bounded(model.id)
+      if (!id || id.includes("#")) return invalid("Invalid model id.")
+      const variant = model.variant === undefined ? undefined : bounded(model.variant)
+      if (model.variant !== undefined && !variant) return invalid("Invalid model variant.")
+      const ref: Ref = variant ? { providerID, id, variant } : { providerID, id }
+      return applyManualSwitch(cleanSessionID, ref)
+    }
+
+    try {
+      switchRpc = (await ctx.rpc?.register(SwitchToast, {
+        switchModel: switchModelHandler,
+      } as any)) as typeof switchRpc
+    } catch {}
+
+    // Manual model selection event re-anchors the plan. The plugin's own
+    // switches are marked in pick() and in applyManualSwitch, and ignored
+    // here; only sessions that already have a plan are affected.
     const onModelSelected = async (data: any) => {
       const sessionID = data?.sessionID ? String(data.sessionID) : ""
       const ref = data?.model as Ref | undefined
@@ -935,25 +1050,7 @@ export default Plugin.define({
       if (expected.delete(`${sessionID}|${refKey(ref)}`)) return
       const plan = plans.get(sessionID)
       if (!plan || sameModel(plan.current, ref)) return
-      const agent = agentConfig(plan.agent)
-      if (agent?.disabled === true) return
-      const tiers = resolveTiers(agent, options.tiers, options.defaultTiers)
-      if (!tiers.length) return
-      const at = findTier(tiers, ref)
-      const tierIndex = at < 0 ? 0 : at
-      const ordered = orderForRetry(tierCandidates(tiers[tierIndex]), ref)
-      plans.set(sessionID, makePlan({
-        agent: plan.agent,
-        tierIndex,
-        tierName: tiers[tierIndex].name,
-        candidates: ordered.candidates,
-        cursor: ordered.cursor,
-        current: ref,
-        cycleStart: tierIndex,
-      }))
-      log(
-        `manual model selected session=${sessionID} agent=${plan.agent} tier=${tiers[tierIndex].name} model=${refKey(ref)}`,
-      )
+      anchorPlan(sessionID, plan.agent, ref)
     }
 
     const onEvent = async (event: any) => {

@@ -62,6 +62,9 @@ export type Plan = {
   cycleStart: number
   cycle: number
   exhausted: number[]
+  // Manual switch hold: pins the model for the session until a failure
+  // advances the plan or the agent changes.
+  sticky?: boolean
 }
 
 export type Skip = { ref: Ref; reason: string }

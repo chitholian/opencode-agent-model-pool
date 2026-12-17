@@ -549,3 +549,325 @@ describe("model-switch toast RPC (index wiring)", () => {
     }
   })
 })
+
+describe("manual sub-agent model switch RPC (index wiring)", () => {
+  const handler = (h: ReturnType<typeof makeHarness>) =>
+    h.rpcRegistered[0]?.handlers?.switchModel as (input: any) => Promise<{ ok: boolean; message: string }>
+
+  test("registers the switchModel contract and handler", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      const definition = h.rpcRegistered[0].definition
+      const method = definition.methods.switchModel
+      expect(method.input.required).toEqual(["sessionID", "model"])
+      expect(method.input.additionalProperties).toBe(false)
+      expect(method.input.properties.sessionID.type).toBe("string")
+      expect(method.input.properties.model.required).toEqual(["providerID", "id"])
+      expect(method.input.properties.model.additionalProperties).toBe(false)
+      expect(method.output.required).toEqual(["ok", "message"])
+      expect(method.output.additionalProperties).toBe(false)
+      expect(typeof h.rpcRegistered[0].handlers.switchModel).toBe("function")
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("switches a child session and returns ok", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("schild")
+      const result = await handler(h)({ sessionID: "schild", model: { providerID: "b", id: "z" } })
+      expect(result.ok).toBe(true)
+      expect(result.message).toContain("b/z")
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "schild",
+        model: { providerID: "b", id: "z" },
+      })
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("passes a variant through to switchModel", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("svariant")
+      const result = await handler(h)({
+        sessionID: "svariant",
+        model: { providerID: "a", id: "x", variant: "high" },
+      })
+      expect(result.ok).toBe(true)
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "svariant",
+        model: { providerID: "a", id: "x", variant: "high" },
+      })
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("root, unknown and malformed input return ok:false without switching", async () => {
+    const h = makeHarness()
+    h.sessions.set("root", { id: "root", agent: "agent1" })
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("schild")
+      const before = h.switches.length
+      const unknown = await handler(h)({
+        sessionID: "missing",
+        model: { providerID: "a", id: "x" },
+      })
+      expect(unknown.ok).toBe(false)
+      const root = await handler(h)({
+        sessionID: "root",
+        model: { providerID: "a", id: "x" },
+      })
+      expect(root.ok).toBe(false)
+      for (const bad of [
+        undefined,
+        {},
+        { sessionID: "root" },
+        { sessionID: "   ", model: { providerID: "a", id: "x" } },
+        { sessionID: "schild", model: { providerID: "a" } },
+        { sessionID: "schild", model: { providerID: "", id: "x" } },
+        { sessionID: "schild", model: { providerID: "   ", id: "x" } },
+        { sessionID: "schild", model: { providerID: "a", id: "" } },
+        { sessionID: "schild", model: { providerID: "a", id: "   " } },
+        { sessionID: "schild", model: { providerID: "a/b", id: "x" } },
+        { sessionID: "schild", model: { providerID: "a#b", id: "x" } },
+        { sessionID: "schild", model: { providerID: "a", id: "x#y" } },
+        { sessionID: "schild", model: { providerID: "a".repeat(257), id: "x" } },
+        { sessionID: "schild", model: { providerID: "a", id: "x".repeat(257) } },
+        { sessionID: "schild", model: { providerID: "a", id: "x", variant: "" } },
+        { sessionID: "schild", model: { providerID: "a", id: "x", variant: 3 } },
+      ]) {
+        const res = await handler(h)(bad)
+        expect(res.ok).toBe(false)
+      }
+      expect(h.switches).toHaveLength(before)
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("trims surrounding whitespace in sessionID, providerID and id", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("strim")
+      const result = await handler(h)({
+        sessionID: " strim ",
+        model: { providerID: " a ", id: " x " },
+      })
+      expect(result.ok).toBe(true)
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "strim",
+        model: { providerID: "a", id: "x" },
+      })
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("a failed switch returns ok:false and leaves the plan unchanged", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("sfailmanual")
+      const realSwitch = h.ctx.session.switchModel
+      h.ctx.session.switchModel = async () => {
+        throw new Error("provider down")
+      }
+      const result = await handler(h)({
+        sessionID: "sfailmanual",
+        model: { providerID: "a", id: "y" },
+      })
+      expect(result).toEqual({ ok: false, message: "provider down" })
+      h.ctx.session.switchModel = realSwitch
+      // The plan is still anchored on a/x, so a retry for a/x advances to a/y.
+      const event: any = {
+        sessionID: "sfailmanual",
+        model: { providerID: "a", id: "x" },
+        error: { type: "provider.internal", status: 500, message: "boom" },
+      }
+      await h.hooks.get("retry")(event)
+      expect(event.decision).toEqual({ retry: true, delay: 0 })
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "sfailmanual",
+        model: { providerID: "a", id: "y" },
+      })
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("a manual switch to a higher tier sticks across the next prompt", async () => {
+    const h = makeHarness()
+    h.ctx.options.agents.agent1.tiers = [
+      { name: "t1", startFrom: "first", cooldownSeconds: 60, models: ["a/x", "a/y"] },
+      { name: "t2", startFrom: "first", models: ["b/z"] },
+    ]
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("ssticky")
+      const res = await handler(h)({
+        sessionID: "ssticky",
+        model: { providerID: "b", id: "z" },
+      })
+      expect(res.ok).toBe(true)
+      const before = h.switches.length
+      await h.hooks.get("prompt")({ sessionID: "ssticky" })
+      expect(h.switches).toHaveLength(before)
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "ssticky",
+        model: { providerID: "b", id: "z" },
+      })
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("a failure after a sticky manual pick still advances and clears the hold", async () => {
+    const h = makeHarness()
+    h.ctx.options.agents.agent1.tiers = [
+      { name: "t1", startFrom: "first", cooldownSeconds: 60, models: ["a/x"] },
+      { name: "t2", startFrom: "first", models: ["b/z", "a/y"] },
+    ]
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("sstickyfail")
+      const res = await handler(h)({
+        sessionID: "sstickyfail",
+        model: { providerID: "b", id: "z" },
+      })
+      expect(res.ok).toBe(true)
+      const retry: any = {
+        sessionID: "sstickyfail",
+        model: { providerID: "b", id: "z" },
+        error: { type: "provider.internal", status: 500, message: "boom" },
+      }
+      await h.hooks.get("retry")(retry)
+      expect(retry.decision).toEqual({ retry: true, delay: 0 })
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "sstickyfail",
+        model: { providerID: "a", id: "y" },
+      })
+      // Failure rebuilt the plan without the sticky hold, so the next prompt
+      // can return to the cooled-down lower tier.
+      await h.hooks.get("prompt")({ sessionID: "sstickyfail" })
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "sstickyfail",
+        model: { providerID: "a", id: "x" },
+      })
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("manual pick in an open-circuit tier succeeds without touching the circuit", async () => {
+    const h = makeHarness()
+    h.storage.set("circuit/agent1/t1", { openUntil: Date.now() + 60000 })
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("scircuit")
+      expect(h.switches.at(-1).model).toEqual({ providerID: "b", id: "z" })
+      const circuitBefore = h.storage.get("circuit/agent1/t1")
+      const res = await handler(h)({
+        sessionID: "scircuit",
+        model: { providerID: "a", id: "x" },
+      })
+      expect(res.ok).toBe(true)
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "scircuit",
+        model: { providerID: "a", id: "x" },
+      })
+      expect(h.storage.get("circuit/agent1/t1")).toEqual(circuitBefore)
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("manual pick outside configured tiers works and is not reverted on prompt", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("soutside")
+      const res = await handler(h)({
+        sessionID: "soutside",
+        model: { providerID: "c", id: "q" },
+      })
+      expect(res.ok).toBe(true)
+      const before = h.switches.length
+      await h.hooks.get("prompt")({ sessionID: "soutside" })
+      expect(h.switches).toHaveLength(before)
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "soutside",
+        model: { providerID: "c", id: "q" },
+      })
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("manual switch creates a plan for a child session when none exists", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      h.sessions.set("sorphan", { id: "sorphan", parentID: "p", agent: "agent1" })
+      const res = await handler(h)({
+        sessionID: "sorphan",
+        model: { providerID: "b", id: "z" },
+      })
+      expect(res.ok).toBe(true)
+      const before = h.switches.length
+      await h.hooks.get("prompt")({ sessionID: "sorphan" })
+      expect(h.switches).toHaveLength(before)
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "sorphan",
+        model: { providerID: "b", id: "z" },
+      })
+    } finally {
+      await dispose()
+    }
+  })
+
+  test("session.model.selected for the plugin's own manual switch is ignored", async () => {
+    const h = makeHarness()
+    const dispose = await plugin.setup(h.ctx)
+    try {
+      await h.created("sown")
+      const session = h.sessions.get("sown")
+      session.agent = undefined // skip re-anchoring so the plan stays on a/x
+      const res = await handler(h)({
+        sessionID: "sown",
+        model: { providerID: "a", id: "y" },
+      })
+      expect(res.ok).toBe(true)
+      h.push({
+        type: "session.model.selected",
+        data: { sessionID: "sown", model: { providerID: "a", id: "y" } },
+      })
+      // FIFO: the canary's created event is handled only after the own event.
+      h.push({
+        type: "session.created",
+        data: { sessionID: "sowncanary", parentID: "p", agent: "agent1" },
+      })
+      await until(() => h.switches.some((s) => s.sessionID === "sowncanary"))
+      session.agent = "agent1"
+      const before = h.switches.length
+      await h.hooks.get("prompt")({ sessionID: "sown" })
+      // Plan still anchored on a/x, so the prompt restores it; had the own
+      // event re-anchored the plan to a/y, no switch would happen here.
+      expect(h.switches).toHaveLength(before + 1)
+      expect(h.switches.at(-1)).toEqual({
+        sessionID: "sown",
+        model: { providerID: "a", id: "x" },
+      })
+    } finally {
+      await dispose()
+    }
+  })
+})

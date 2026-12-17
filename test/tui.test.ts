@@ -39,6 +39,7 @@ const makeCtx = (models: unknown[] = liveModels) => {
     confirms: [] as any[],
     alerts: [] as any[],
     toasts: [] as any[],
+    syncs: 0,
   }
   const ctx: any = {
     ui: {
@@ -70,7 +71,9 @@ const makeCtx = (models: unknown[] = liveModels) => {
       location: {
         model: {
           list: () => models,
-          sync: async () => {},
+          sync: async () => {
+            calls.syncs++
+          },
         },
       },
     },
@@ -921,5 +924,190 @@ describe("agent management", () => {
     await runModelPoolEditor(h.ctx, store())
     const msg = h.calls.confirms[0].message.toLowerCase()
     expect(msg).toContain("default")
+  })
+})
+
+describe("switch running subagent model", () => {
+  const doc = {
+    tiers: {
+      t1: { models: ["a/x"] },
+      t2: { models: ["b/z"] },
+    },
+    agents: { build: { tiers: [{ name: "t1" }, { name: "t2" }] } },
+  }
+  const sessions = [
+    { id: "s1", parentID: "root", agent: "build", title: "Fix bug", model: { providerID: "a", id: "x" } },
+    { id: "root", agent: "build", title: "Main" },
+    { id: "s2", parentID: "root", agent: "build", title: "Idle one", model: { providerID: "a", id: "y" } },
+  ]
+  const attach = (
+    h: ReturnType<typeof makeCtx>,
+    opts: {
+      sessions?: any[]
+      status?: Record<string, "idle" | "running">
+      switchModel?: (input: any) => Promise<any>
+      models?: any[]
+    } = {},
+  ) => {
+    const rpcCalls: any[] = []
+    const list = opts.sessions ?? sessions
+    h.ctx.data.session = {
+      list: () => list,
+      status: (id: string) => opts.status?.[id] ?? (id === "s1" ? "running" : "idle"),
+    }
+    h.ctx.client = {
+      rpc: (_def: any) => ({
+        events: { on: () => () => {} },
+        switchModel: async (input: any) => {
+          rpcCalls.push(input)
+          return opts.switchModel
+            ? opts.switchModel(input)
+            : { ok: true, message: `Switched ${input.sessionID}.` }
+        },
+      }),
+    }
+    if (opts.models) h.ctx.data.location.model.list = () => opts.models!
+    return rpcCalls
+  }
+
+  test("main menu shows Running subagents…", async () => {
+    writeDoc(doc)
+    const h = makeCtx()
+    h.selectQ.push("__sessions__", undefined)
+    attach(h, { sessions: [] })
+    await runModelPoolEditor(h.ctx, store())
+    const main = h.calls.selects[0]
+    expect(
+      main.options.some((o: any) => o.value === "__sessions__" && o.title === "Running subagents…"),
+    ).toBe(true)
+  })
+
+  test("lists only running child sessions with agent, title, parent and model", async () => {
+    writeDoc(doc)
+    const h = makeCtx()
+    h.selectQ.push("__sessions__", undefined, undefined)
+    attach(h)
+    await runModelPoolEditor(h.ctx, store())
+    const list = h.calls.selects[1]
+    expect(list.options.map((o: any) => o.value)).toEqual(["s1"])
+    expect(list.options[0].title).toContain("build")
+    expect(list.options[0].title).toContain("Fix bug")
+    expect(list.options[0].description).toContain("root")
+    expect(list.options[0].description).toContain("a/x")
+  })
+
+  test("no running subagent sessions shows a warning and never calls rpc", async () => {
+    writeDoc(doc)
+    const h = makeCtx()
+    h.selectQ.push("__sessions__", undefined)
+    const rpcCalls = attach(h, { sessions: sessions.filter((s) => s.id !== "s1") })
+    await runModelPoolEditor(h.ctx, store())
+    expect(rpcCalls).toHaveLength(0)
+    expect(
+      h.calls.toasts.some(
+        (t) => t.variant === "warning" && t.message === "No running subagent sessions.",
+      ),
+    ).toBe(true)
+  })
+
+  test("tier models are listed first (labelled by tier), then other live models; picking sends the switch", async () => {
+    writeDoc(doc)
+    const h = makeCtx()
+    h.selectQ.push("__sessions__", "s1", "b/z", undefined)
+    const rpcCalls = attach(h)
+    await runModelPoolEditor(h.ctx, store())
+    const picker = h.calls.selects[2]
+    expect(picker.options.map((o: any) => o.value)).toEqual(["a/x", "b/z", "a/y"])
+    expect(`${picker.options[0].title} ${picker.options[0].description ?? ""} ${picker.options[0].category ?? ""}`).toContain("t1")
+    expect(`${picker.options[1].title} ${picker.options[1].description ?? ""} ${picker.options[1].category ?? ""}`).toContain("t2")
+    expect(picker.current).toBe("a/x")
+    expect(picker.search("a/y", picker.options).map((o: any) => o.value)).toEqual(["a/y"])
+    expect(h.calls.syncs).toBeGreaterThanOrEqual(1)
+    expect(rpcCalls).toEqual([{ sessionID: "s1", model: { providerID: "b", id: "z" } }])
+    expect(h.calls.toasts.some((t) => t.variant === "success")).toBe(true)
+  })
+
+  test("picking a variant tier model sends providerID, id and variant", async () => {
+    writeDoc({
+      tiers: { t1: { models: ["a/x#fast"] } },
+      agents: { build: { tiers: [{ name: "t1" }] } },
+    })
+    const h = makeCtx()
+    h.selectQ.push("__sessions__", "s1", "a/x#fast", undefined)
+    const rpcCalls = attach(h, { models: [] })
+    await runModelPoolEditor(h.ctx, store())
+    expect(rpcCalls).toEqual([
+      { sessionID: "s1", model: { providerID: "a", id: "x", variant: "fast" } },
+    ])
+  })
+
+  test("a live model outside the agent's tiers can be selected", async () => {
+    writeDoc(doc)
+    const h = makeCtx()
+    h.selectQ.push("__sessions__", "s1", "a/y", undefined)
+    const rpcCalls = attach(h)
+    await runModelPoolEditor(h.ctx, store())
+    expect(rpcCalls).toEqual([{ sessionID: "s1", model: { providerID: "a", id: "y" } }])
+  })
+
+  test("falls back to a prompt when no models are listed; valid ref is sent", async () => {
+    writeDoc({ tiers: {}, agents: { build: { tiers: [{ name: "t1" }] } } })
+    const h = makeCtx([])
+    h.selectQ.push("__sessions__", "s1", undefined)
+    h.promptQ.push("c/q#v2")
+    const rpcCalls = attach(h, { models: [] })
+    await runModelPoolEditor(h.ctx, store())
+    expect(h.calls.prompts[0]).toBeDefined()
+    expect(rpcCalls).toEqual([
+      { sessionID: "s1", model: { providerID: "c", id: "q", variant: "v2" } },
+    ])
+  })
+
+  test("prompt fallback rejects an invalid ref without calling rpc", async () => {
+    writeDoc({ tiers: {}, agents: { build: { tiers: [{ name: "t1" }] } } })
+    const h = makeCtx([])
+    h.selectQ.push("__sessions__", "s1", undefined)
+    h.promptQ.push("not-a-model")
+    const rpcCalls = attach(h, { models: [] })
+    await runModelPoolEditor(h.ctx, store())
+    expect(rpcCalls).toHaveLength(0)
+    expect(h.calls.toasts.some((t) => t.variant === "error")).toBe(true)
+  })
+
+  test("rpc ok:false shows an error toast", async () => {
+    writeDoc(doc)
+    const h = makeCtx()
+    h.selectQ.push("__sessions__", "s1", "b/z", undefined)
+    attach(h, { switchModel: async () => ({ ok: false, message: "Session not found." }) })
+    await runModelPoolEditor(h.ctx, store())
+    expect(
+      h.calls.toasts.some((t) => t.variant === "error" && t.message.includes("Session not found.")),
+    ).toBe(true)
+  })
+
+  test("rpc throwing shows an error toast", async () => {
+    writeDoc(doc)
+    const h = makeCtx()
+    h.selectQ.push("__sessions__", "s1", "b/z", undefined)
+    attach(h, {
+      switchModel: async () => {
+        throw new Error("rpc down")
+      },
+    })
+    await runModelPoolEditor(h.ctx, store())
+    expect(
+      h.calls.toasts.some((t) => t.variant === "error" && t.message.includes("rpc down")),
+    ).toBe(true)
+  })
+
+  test("cancelling the session or model picker sends nothing and leaves the config untouched", async () => {
+    writeDoc(doc)
+    const before = readText()
+    const h = makeCtx()
+    h.selectQ.push("__sessions__", undefined, "__sessions__", "s1", undefined, undefined)
+    const rpcCalls = attach(h)
+    await runModelPoolEditor(h.ctx, store())
+    expect(rpcCalls).toHaveLength(0)
+    expect(readText()).toBe(before)
   })
 })

@@ -6,7 +6,15 @@ import {
   type ConfigStore,
   type LoadedConfig,
 } from "./config-store"
-import { parseModels, parseRef, refKey, tierEntryName } from "./pool"
+import {
+  modelRef,
+  parseModels,
+  parseRef,
+  refKey,
+  resolveTiers,
+  tierEntryName,
+  type Ref,
+} from "./pool"
 import { SwitchToast } from "./toast-rpc"
 
 // Minimal structural slice of the TUI context this editor uses. Keeping it
@@ -69,7 +77,28 @@ interface TuiContextLike {
         sync?: (location?: unknown) => Promise<void>
       }
     }
+    session?: {
+      list: () => readonly SessionLike[] | undefined
+      status: (sessionID: string) => string | undefined
+    }
   }
+  client?: {
+    rpc: (definition: unknown) => {
+      events: { on: (event: string, handler: (event: any) => void) => unknown }
+      switchModel?: (input: {
+        sessionID: string
+        model: { providerID: string; id: string; variant?: string }
+      }) => Promise<{ ok: boolean; message: string } | undefined>
+    }
+  }
+}
+
+type SessionLike = {
+  id: string
+  parentID?: string
+  agent?: string
+  title?: string
+  model?: { providerID: string; id: string; variant?: string }
 }
 
 type MutResult = { ok: true; message: string } | { ok: false; message: string }
@@ -782,6 +811,133 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
     }
   }
 
+  const sessionModelRef = (session: SessionLike): string | undefined => {
+    const model = session.model
+    if (!model?.providerID || !model?.id) return undefined
+    return refKey({
+      providerID: model.providerID,
+      id: model.id,
+      ...(model.variant ? { variant: model.variant } : {}),
+    })
+  }
+
+  // Switch a currently running subagent session's model through the server
+  // plugin RPC (bypasses circuit/tier logic server-side). Read-only on the
+  // config file: nothing is saved.
+  const showRunningSessions = async (): Promise<void> => {
+    const loaded = await loadFresh()
+    if (!loaded) return
+    const running = (ctx.data.session?.list() ?? []).filter(
+      (session) => !!session?.id && !!session.parentID && ctx.data.session?.status(session.id) === "running",
+    )
+    if (!running.length) {
+      toast.show({ message: "No running subagent sessions.", variant: "warning" })
+      return
+    }
+    const sessionID = await dialog.select({
+      title: "Running subagents",
+      placeholder: "Search sessions…",
+      options: running.map((session) => {
+        const agent = session.agent ?? "?"
+        const model = sessionModelRef(session)
+        return {
+          title: session.title ? `${agent} · ${session.title}` : agent,
+          value: session.id,
+          description: [
+            session.parentID ? `parent ${session.parentID}` : undefined,
+            model ? `model ${model}` : undefined,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        }
+      }),
+    })
+    if (sessionID === undefined) return
+    const session = running.find((item) => item.id === sessionID)
+    if (!session) return
+
+    const options: DialogOption<string>[] = []
+    const seen = new Set<string>()
+    const addOption = (ref: Ref, extra: Partial<DialogOption<string>> = {}) => {
+      const value = refKey(ref)
+      if (seen.has(value)) return
+      seen.add(value)
+      options.push({ title: value, value, description: value, ...extra })
+    }
+    const agent = session.agent ? loaded.doc.agents?.[session.agent] : undefined
+    for (const tier of resolveTiers(agent, loaded.doc.tiers, loaded.doc.defaultTiers)) {
+      for (const ref of tier.models) {
+        addOption(ref, { category: tier.name, description: `tier ${tier.name} · ${refKey(ref)}` })
+      }
+    }
+    try {
+      await ctx.data.location.model.sync?.()
+      // shortcut: live variants are selectable only via tier config or the prompt fallback; add variant options if live models ever expose them.
+      for (const model of ctx.data.location.model.list() ?? []) {
+        if (model.enabled === false) continue
+        const ref = parseRef(modelRefString(model) ?? "")
+        if (!ref) continue
+        const value = refKey(ref)
+        if (seen.has(value)) continue
+        const title = model.name && model.name !== value ? `${model.name} (${value})` : value
+        addOption(ref, { title, description: value })
+      }
+    } catch {}
+
+    let ref: Ref | undefined
+    if (!options.length) {
+      const text = await dialog.prompt({
+        title: "Switch model",
+        description: `No models listed for ${session.id}. Enter a model reference as provider/model[#variant].`,
+        placeholder: "provider/model",
+      })
+      if (text === undefined) return
+      const parsed = parseRef(text)
+      if (!parsed) {
+        toast.show({
+          message: `"${text}" is not a valid model reference (provider/model[#variant]).`,
+          variant: "error",
+        })
+        return
+      }
+      ref = parsed
+    } else {
+      const selected = await dialog.select({
+        title: `Switch model for ${session.agent ?? "subagent"} · ${session.title ?? session.id}`,
+        placeholder: "Search models…",
+        ...(sessionModelRef(session) ? { current: sessionModelRef(session) } : {}),
+        options,
+        search: (query, options) =>
+          query
+            ? options.filter((o) => `${o.title} ${o.value}`.toLowerCase().includes(query.toLowerCase()))
+            : options,
+      })
+      if (selected === undefined) return
+      const parsed = parseRef(selected)
+      if (!parsed) {
+        toast.show({
+          message: `"${selected}" is not a valid model reference (provider/model[#variant]).`,
+          variant: "error",
+        })
+        return
+      }
+      ref = parsed
+    }
+
+    try {
+      const result = await ctx.client
+        ?.rpc(SwitchToast)
+        .switchModel?.({ sessionID: session.id, model: modelRef(ref) })
+      if (result?.ok === true) {
+        toast.show({ message: result.message || `Switched ${session.id}.`, variant: "success" })
+      } else {
+        toast.show({ message: result?.message || `Could not switch ${session.id}.`, variant: "error" })
+      }
+    } catch (error) {
+      toast.show({ message: `Could not switch ${session.id}: ${errText(error)}`, variant: "error" })
+    }
+  }
+
   const showMain = async (): Promise<void> => {
     while (true) {
       const loaded = await loadFresh()
@@ -798,6 +954,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           { title: "Add tier…", value: "__add_tier__" },
           { title: `Default tiers… (${defaultCount || "none"})`, value: "__defaults__" },
           { title: "Agents…", value: "__agents__" },
+          { title: "Running subagents…", value: "__sessions__" },
         ],
       })
       if (sel === undefined) return
@@ -830,6 +987,12 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
         await showAgents()
         continue
       }
+
+      if (sel === "__sessions__") {
+        await showRunningSessions()
+        continue
+      }
+
       if (sel.startsWith("tier:")) await showTopTier(sel.slice("tier:".length))
     }
   }
