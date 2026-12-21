@@ -121,25 +121,69 @@ describe("top-level tiers", () => {
     expect(h.calls.toasts.some((t) => t.variant === "error" || t.variant === "warning")).toBe(true)
   })
 
-  test("add model via live picker", async () => {
+  test("add multiple models via live picker", async () => {
     writeDoc({ tiers: { free: { models: ["a/x"] } } })
     const h = makeCtx()
-    h.selectQ.push("tier:free", "__add_model__", "b/z", undefined, undefined)
+    h.selectQ.push("tier:free", "__add_model__", "a/y", "b/z", undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().tiers.free.models).toEqual(["a/x", "a/y", "b/z"])
+    const pickers = h.calls.selects.filter((s) => s.options?.some((o: any) => o.value === "b/z"))
+    expect(pickers.length).toBeGreaterThanOrEqual(3)
+    const confirmed = pickers[pickers.length - 1]
+    expect(confirmed.options.some((o: any) => o.value === "__done__")).toBe(false)
+    expect(confirmed.options.find((o: any) => o.value === "a/y").title).toContain("✓")
+    expect(confirmed.options.find((o: any) => o.value === "b/z").title).toContain("✓")
+    expect(confirmed.search("b/z", confirmed.options).map((o: any) => o.value)).toEqual(["b/z"])
+  })
+
+  test("picker ctrl+a/ctrl+r shortcuts add and remove highlighted models", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } } })
+    const h = makeCtx()
+    h.selectQ.push(
+      "tier:free",
+      "__add_model__",
+      triggerOn("ctrl+a", "a/y"),
+      triggerOn("ctrl+a", "b/z"),
+      triggerOn("ctrl+r", "a/y"),
+      undefined,
+    )
+    h.confirmQ.push(true)
     await runModelPoolEditor(h.ctx, store())
     expect(readDoc().tiers.free.models).toEqual(["a/x", "b/z"])
-    // picker was offered the live models with a searchable select
-    const picker = h.calls.selects.find((s) => s.options?.some((o: any) => o.value === "b/z"))
-    expect(picker).toBeDefined()
+    expect(h.calls.confirms[0].message).toContain("a/y")
+    const pickers = h.calls.selects.filter((s) => s.options?.some((o: any) => o.value === "b/z"))
+    const picker = pickers[pickers.length - 1]
+    expect(picker.actions.map((a: any) => a.bind)).toEqual(["ctrl+a", "ctrl+r"])
+    expect(picker.options.find((o: any) => o.value === "b/z").title).toContain("✓")
+    expect(picker.options.find((o: any) => o.value === "a/y").title).not.toContain("✓")
   })
 
   test("duplicate model from picker is rejected, file untouched", async () => {
     writeDoc({ tiers: { free: { models: ["a/x"] } } })
     const before = readText()
     const h = makeCtx()
-    h.selectQ.push("tier:free", "__add_model__", "a/x", undefined, undefined)
+    h.selectQ.push("tier:free", "__add_model__", "a/x", undefined)
     await runModelPoolEditor(h.ctx, store())
     expect(readText()).toBe(before)
     expect(h.calls.toasts.some((t) => t.variant === "error" || t.variant === "warning")).toBe(true)
+  })
+
+  test("a duplicate after an immediate add keeps the earlier add", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } } })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", "__add_model__", "a/y", "a/x", undefined)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().tiers.free.models).toEqual(["a/x", "a/y"])
+    expect(h.calls.toasts.some((t) => t.variant === "error")).toBe(true)
+  })
+
+  test("no live model list: prompt accepts comma-separated refs", async () => {
+    writeDoc({ tiers: { free: { models: [] } }, agents: {} })
+    const h = makeCtx([])
+    h.selectQ.push("tier:free", "__add_model__", undefined)
+    h.promptQ.push("a/x, b/z")
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().tiers.free.models).toEqual(["a/x", "b/z"])
   })
 
   test("removing the last model warns that the tier becomes inactive", async () => {
@@ -183,6 +227,7 @@ describe("per-agent editing", () => {
       "agentTier:0",
       "__add_model__",
       pickerValue,
+      undefined, // picker → back
       undefined, // agent tier view → back
       undefined, // agent view → back
       undefined, // agents menu → back
@@ -213,6 +258,31 @@ describe("per-agent editing", () => {
     const entry = readDoc().agents.build.tiers[0]
     expect(entry.models).toEqual(["a/x", "a/y"])
     expect(entry.addModels).toBeUndefined()
+  })
+
+  test("agent without own models: multiple adds land in addModels in selection order", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"] } },
+      agents: { build: { tiers: [{ name: "free" }] } },
+    })
+    const h = makeCtx()
+    h.selectQ.push(
+      "__agents__",
+      "agent:build",
+      "agentTier:0",
+      "__add_model__",
+      "b/z",
+      "a/y",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    )
+    await runModelPoolEditor(h.ctx, store())
+    const entry = readDoc().agents.build.tiers[0]
+    expect(entry.addModels).toEqual(["b/z", "a/y"])
+    expect(entry.models).toBeUndefined()
   })
 
   test("removing an inherited model for an agent records skipModels", async () => {
@@ -391,14 +461,14 @@ describe("model list reordering — no move rows", () => {
 
 describe("shortcut-key reordering (footer actions)", () => {
 
-  test("top-level tier dialog registers ctrl+up/ctrl+down actions; main tiers dialog has none", async () => {
+  test("top-level tier dialog registers ctrl+up/ctrl+down/ctrl+r actions; main tiers dialog has none", async () => {
     writeDoc({ tiers: { free: { models: ["a/x", "a/y"] } }, agents: {} })
     const h = makeCtx()
     h.selectQ.push("tier:free", undefined, undefined)
     await runModelPoolEditor(h.ctx, store())
     expect(h.calls.selects[0].actions).toBeUndefined()
     const tierDialog = h.calls.selects.find((s) => s.options?.some((o: any) => o.value === "model:a/x"))
-    expect(tierDialog.actions.map((a: any) => a.bind)).toEqual(["ctrl+up", "ctrl+down"])
+    expect(tierDialog.actions.map((a: any) => a.bind)).toEqual(["ctrl+up", "ctrl+down", "ctrl+r"])
     expect(tierDialog.actions.every((a: any) => a.selection === "required")).toBe(true)
   })
 
@@ -504,6 +574,54 @@ describe("shortcut-key reordering (footer actions)", () => {
     await runModelPoolEditor(h.ctx, store())
     expect(readDoc().agents.build.tiers.map((t: any) => t.name)).toEqual(["paid", "free", "cheap"])
     expect(h.calls.toasts.some((t) => t.variant === "success")).toBe(true)
+  })
+})
+
+describe("remove shortcut in existing model lists", () => {
+  test("top-level tier dialog ctrl+r removes the highlighted model after confirmation", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x", "a/y"] } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", triggerOn("ctrl+r", "model:a/y"), undefined, undefined)
+    h.confirmQ.push(true)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().tiers.free.models).toEqual(["a/x"])
+    expect(h.calls.confirms[0].message).toContain("a/y")
+  })
+
+  test("top-level tier dialog ctrl+r on the last model keeps the last-model warning", async () => {
+    writeDoc({ tiers: { free: { models: ["a/x"] } }, agents: {} })
+    const h = makeCtx()
+    h.selectQ.push("tier:free", triggerOn("ctrl+r", "model:a/x"), undefined, undefined)
+    h.confirmQ.push(false)
+    await runModelPoolEditor(h.ctx, store())
+    expect(readDoc().tiers.free.models).toEqual(["a/x"])
+    expect(h.calls.confirms[0].message.toLowerCase()).toContain("last")
+  })
+
+  test("agent tier dialog ctrl+r removes own/added rows and skips inherited rows", async () => {
+    writeDoc({
+      tiers: { free: { models: ["a/x"] } },
+      agents: { build: { tiers: [{ name: "free", addModels: ["b/z"] }] } },
+    })
+    const h = makeCtx()
+    h.selectQ.push(
+      "__agents__",
+      "agent:build",
+      "agentTier:0",
+      triggerOn("ctrl+r", "inherited:a/x"),
+      triggerOn("ctrl+r", "added:b/z"),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    )
+    h.confirmQ.push(true, true)
+    await runModelPoolEditor(h.ctx, store())
+    const entryDialog = h.calls.selects.find((s) => s.options?.some((o: any) => o.value === "added:b/z"))
+    expect(entryDialog.actions.map((a: any) => a.bind)).toEqual(["ctrl+up", "ctrl+down", "ctrl+r"])
+    const entry = readDoc().agents.build.tiers[0]
+    expect(entry.skipModels).toEqual(["a/x"])
+    expect(entry.addModels).toBeUndefined()
   })
 })
 

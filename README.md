@@ -252,8 +252,10 @@ command palette) opens a dialog editor for the dedicated config file
 `~/.config/opencode/` — or `$XDG_CONFIG_HOME/opencode/` when that variable is
 set). It edits top-level tiers and per-agent configuration:
 
-- **Top-level tiers**: add/delete tiers, add/remove/reorder models (a searchable
-  picker over the live model list), and edit `startFrom`, `cooldownSeconds`,
+- **Top-level tiers**: add/delete tiers, add/remove/reorder models via a
+  searchable picker over the live model list (selecting a row or `ctrl+a` adds
+  the highlighted model immediately, `ctrl+r` removes it after confirmation;
+  the picker stays open until dismissed), and edit `startFrom`, `cooldownSeconds`,
   and `disabled` (all three also editable per-agent, see below).
 - **Agents**: pick an agent, then one of its ladder tiers. An agent tier with
   its own `models` list edits that list; a tier with no own list keeps
@@ -267,6 +269,8 @@ on the selected row), and applies to stored ordered lists only: top-level
 `models`, per-agent own `models`, `addModels`, and an agent's tier ladder
 (`agents[x].tiers[]`). Inherited models are never reorderable (that would
 copy the inherited list into the agent tier), and `skipModels` has no order.
+Ctrl+R removes the highlighted model from these existing-model dialogs with
+the same confirmation as selecting that row.
 
 Tier properties (`startFrom`, `cooldownSeconds`, `disabled`) are editable in
 both the top-level tier dialog and the per-agent tier dialog. Rows show the

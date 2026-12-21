@@ -156,9 +156,22 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
     }
   }
 
-  // Searchable picker over the live model list. Free-text entry is used
-  // only when the live list is unavailable/empty.
-  const pickModel = async (): Promise<string | undefined> => {
+  type PickerOps = {
+    included: Set<string>
+    add: (ref: string) => Promise<boolean>
+    remove: (ref: string) => Promise<boolean>
+  }
+
+  // Searchable picker over the live model list. Models already in `included`
+  // show a checkmark; ctrl+a (or selecting a row) adds immediately and ctrl+r
+  // removes immediately, keeping the picker open for more edits until it is
+  // dismissed. Free-text entry (comma/newline separated) is used only when
+  // the live list is unavailable/empty.
+  const pickModels = async (ops: PickerOps): Promise<void> => {
+    const keyOf = (ref: string) => {
+      const parsed = parseRef(ref)
+      return parsed ? refKey(parsed) : ref
+    }
     const byRef = new Map<string, string>()
     try {
       await ctx.data.location.model.sync?.()
@@ -172,32 +185,97 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
     } catch {}
     if (!byRef.size) {
       const text = await dialog.prompt({
-        title: "Add model",
-        description: "No live model list available. Enter a model reference as provider/model[#variant].",
-        placeholder: "provider/model",
+        title: "Add models",
+        description:
+          "No live model list available. Enter model references as provider/model[#variant], separated by commas.",
+        placeholder: "provider/model, provider/model",
       })
-      return text?.trim() || undefined
+      const refs = (text ?? "")
+        .split(/[,\n]+/)
+        .map((ref) => ref.trim())
+        .filter(Boolean)
+      for (const ref of refs) {
+        if (await ops.add(ref)) ops.included.add(keyOf(ref))
+      }
+      return
     }
-    return dialog.select({
-      title: "Add model",
-      placeholder: "Search models…",
-      options: [...byRef].map(([value, title]) => ({ title, value, description: value })),
-      search: (query, options) =>
-        query
-          ? options.filter((o) => `${o.title} ${o.value}`.toLowerCase().includes(query.toLowerCase()))
-          : options,
-    })
+    let current: string | undefined
+    let pendingAction: { kind: "add" | "remove"; value: string } | undefined
+    while (true) {
+      const options = [...byRef].map(([value, title]) => ({
+        title: `${ops.included.has(keyOf(value)) ? "✓ " : ""}${title}`,
+        value,
+        description: value,
+      }))
+      const sel = await dialog.select({
+        title: "Add models",
+        placeholder: "Search models…",
+        ...(current ? { current } : {}),
+        options,
+        search: (query, opts) => {
+          const q = query.trim().toLowerCase()
+          return q ? opts.filter((o) => `${o.title} ${o.value}`.toLowerCase().includes(q)) : opts
+        },
+        actions: [
+          {
+            bind: "ctrl+a",
+            title: "Add",
+            selection: "required" as const,
+            onTrigger: (value: string) => {
+              pendingAction = { kind: "add", value }
+              dialog.clear()
+            },
+          },
+          {
+            bind: "ctrl+r",
+            title: "Remove",
+            selection: "required" as const,
+            onTrigger: (value: string) => {
+              if (!ops.included.has(keyOf(value))) return
+              pendingAction = { kind: "remove", value }
+              dialog.clear()
+            },
+          },
+        ],
+      })
+      if (sel === undefined) {
+        if (!pendingAction) return
+        const { kind, value } = pendingAction
+        pendingAction = undefined
+        current = value
+        const changed = kind === "add" ? await ops.add(value) : await ops.remove(value)
+        if (changed) {
+          if (kind === "add") ops.included.add(keyOf(value))
+          else ops.included.delete(keyOf(value))
+        }
+        continue
+      }
+      current = sel
+      if (await ops.add(sel)) ops.included.add(keyOf(sel))
+    }
   }
 
-  const addModelToList = (list: string[], ref: string, where: string): MutResult => {
-    const parsed = parseRef(ref)
-    if (!parsed) return fail(`"${ref}" is not a valid model reference (provider/model[#variant]).`)
-    const key = refKey(parsed)
-    if (list.some((m) => parseRef(m) && refKey(parseRef(m)!) === key)) {
-      return fail(`Model ${ref} is already in ${where}.`)
+  const addModelsToList = (list: string[], refs: readonly string[], where: string): MutResult => {
+    const seen = new Set<string>()
+    for (const m of list) {
+      const parsed = parseRef(m)
+      if (parsed) seen.add(refKey(parsed))
     }
-    list.push(ref)
-    return ok(`Added ${ref} to ${where}.`)
+    const added: string[] = []
+    for (const ref of refs) {
+      const parsed = parseRef(ref)
+      if (!parsed) return fail(`"${ref}" is not a valid model reference (provider/model[#variant]).`)
+      const key = refKey(parsed)
+      if (seen.has(key)) return fail(`Model ${ref} is already in ${where}.`)
+      seen.add(key)
+      added.push(ref)
+    }
+    list.push(...added)
+    return ok(
+      added.length === 1
+        ? `Added ${added[0]} to ${where}.`
+        : `Added ${added.length} models to ${where}: ${added.join(", ")}.`,
+    )
   }
 
   // Swap ref with its neighbour; false when missing or already at the edge
@@ -224,6 +302,16 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
     { bind: "ctrl+up", title: upTitle, selection: "required" as const, onTrigger: (value: string) => start(value, -1) },
     { bind: "ctrl+down", title: downTitle, selection: "required" as const, onTrigger: (value: string) => start(value, 1) },
   ]
+
+  // Footer-action shortcut to remove the selected model row. Like move
+  // shortcuts, it clears the dialog so the caller's loop runs the normal
+  // row-selection flow (confirmation included) for the recorded value.
+  const removeShortcutAction = (start: (value: string) => void) => ({
+    bind: "ctrl+r",
+    title: "Remove",
+    selection: "required" as const,
+    onTrigger: start,
+  })
 
   // Common tier properties editable in both tier dialogs. Display mirrors
   // pool.resolveTiers: an own (stored) value wins; otherwise the inherited
@@ -297,6 +385,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
 
   const showTopTier = async (name: string): Promise<void> => {
     let pendingMove: { ref: string; dir: -1 | 1 } | undefined
+    let pendingRemove: string | undefined
     let currentValue: string | undefined
     while (true) {
       const loaded = await loadFresh()
@@ -324,7 +413,47 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           )
         })
       }
-      const sel = await dialog.select({
+      const addModelRef = async (ref: string): Promise<boolean> => {
+        const fresh = await loadFresh()
+        if (!fresh?.doc.tiers?.[name]) return false
+        let added = false
+        await apply(fresh, (doc) => {
+          const t = doc.tiers?.[name]
+          if (!t) return fail(`Tier "${name}" no longer exists.`)
+          const list: string[] = (t.models ??= [])
+          const result = addModelsToList(list, [ref], `tier "${name}"`)
+          added = result.ok
+          return result
+        })
+        return added
+      }
+      const removeModelRef = async (ref: string): Promise<boolean> => {
+        const fresh = await loadFresh()
+        const tier = fresh?.doc.tiers?.[name]
+        if (!fresh || !tier) return false
+        const list: string[] = tier.models ?? []
+        const message =
+          `Remove ${ref} from tier "${name}"?` +
+          (list.length === 1
+            ? `\n\nThis is the last model — the tier will become inactive until a model is added.`
+            : "")
+        const confirmed = await dialog.confirm({ title: "Remove model", message })
+        if (!confirmed) return false
+        let removed = false
+        await apply(fresh, (doc) => {
+          const t = doc.tiers?.[name]
+          if (!t) return fail(`Tier "${name}" no longer exists.`)
+          const list: string[] = t.models ?? []
+          const at = list.indexOf(ref)
+          if (at < 0) return fail(`Model ${ref} is no longer in tier "${name}".`)
+          list.splice(at, 1)
+          t.models = list
+          removed = true
+          return ok(`Removed ${ref} from tier "${name}".`)
+        })
+        return removed
+      }
+      let sel = await dialog.select({
         title: `${name} — ${models.length} model(s)${tierInfo(tier)}`,
         ...(currentValue ? { current: currentValue } : {}),
         options: [
@@ -332,32 +461,38 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           { title: tierPropLabel("startFrom", tier, undefined), value: "prop:startFrom" },
           { title: tierPropLabel("cooldownSeconds", tier, undefined), value: "prop:cooldownSeconds" },
           { title: tierPropLabel("disabled", tier, undefined), value: "prop:disabled" },
-          { title: "Add model…", value: "__add_model__" },
+          { title: "Add models…", value: "__add_model__" },
           { title: "Delete tier…", value: "__delete_tier__" },
         ],
-        actions: moveShortcutActions((value, dir) => {
-          if (!value.startsWith("model:")) return
-          pendingMove = { ref: value.slice("model:".length), dir }
-          dialog.clear()
-        }),
+        actions: [
+          ...moveShortcutActions((value, dir) => {
+            if (!value.startsWith("model:")) return
+            pendingMove = { ref: value.slice("model:".length), dir }
+            dialog.clear()
+          }),
+          removeShortcutAction((value) => {
+            if (!value.startsWith("model:")) return
+            pendingRemove = value
+            dialog.clear()
+          }),
+        ],
       })
       currentValue = undefined
       if (sel === undefined) {
-        if (!pendingMove) return
-        const { ref, dir } = pendingMove
-        pendingMove = undefined
-        currentValue = `model:${ref}`
-        await applyMove(ref, dir)
-        continue
+        if (pendingMove) {
+          const { ref, dir } = pendingMove
+          pendingMove = undefined
+          currentValue = `model:${ref}`
+          await applyMove(ref, dir)
+          continue
+        }
+        if (pendingRemove === undefined) return
+        sel = pendingRemove
+        pendingRemove = undefined
       }
 
       if (sel === "__add_model__") {
-        const ref = await pickModel()
-        if (ref === undefined) continue
-        await apply(loaded, (doc) => {
-          const list: string[] = (doc.tiers[name].models ??= [])
-          return addModelToList(list, ref, `tier "${name}"`)
-        })
+        await pickModels({ included: refKeysOf(models), add: addModelRef, remove: removeModelRef })
         continue
       }
 
@@ -408,22 +543,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       }
 
       if (sel.startsWith("model:")) {
-        const ref = sel.slice("model:".length)
-        const message =
-          `Remove ${ref} from tier "${name}"?` +
-          (models.length === 1
-            ? `\n\nThis is the last model — the tier will become inactive until a model is added.`
-            : "")
-        const confirmed = await dialog.confirm({ title: "Remove model", message })
-        if (!confirmed) continue
-        await apply(loaded, (doc) => {
-          const list: string[] = doc.tiers[name].models ?? []
-          const at = list.indexOf(ref)
-          if (at < 0) return fail(`Model ${ref} is no longer in tier "${name}".`)
-          list.splice(at, 1)
-          doc.tiers[name].models = list
-          return ok(`Removed ${ref} from tier "${name}".`)
-        })
+        await removeModelRef(sel.slice("model:".length))
       }
     }
   }
@@ -466,6 +586,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
 
   const showLadderEntry = async (ladder: Ladder, index: number): Promise<void> => {
     let pendingMove: { listKey: "models" | "addModels"; ref: string; dir: -1 | 1 } | undefined
+    let pendingRemove: string | undefined
     let currentValue: string | undefined
     while (true) {
       const loaded = await loadFresh()
@@ -517,8 +638,117 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           )
         })
       }
+      const addModelRef = async (ref: string): Promise<boolean> => {
+        const fresh = await loadFresh()
+        if (!fresh) return false
+        let added = false
+        await apply(fresh, (doc) => {
+          const target = entryOf(doc)
+          if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
+          // Schema semantics (resolveTiers): a non-empty own models list
+          // wins outright, so adds go there. With no own list the tier
+          // keeps inheriting and adds go to addModels (appended after
+          // skipModels) — inherited values are never materialized.
+          if (parseModels(target.models).length > 0) {
+            const result = addModelsToList(
+              (target.models ??= []),
+              [ref],
+              `${ladder.label}'s own models for "${topName}"`,
+            )
+            added = result.ok
+            return result
+          }
+          const parsed = parseRef(ref)
+          if (!parsed) return fail(`"${ref}" is not a valid model reference (provider/model[#variant]).`)
+          const resolved = refKeysOf(target.addModels ?? [])
+          const targetSkip = refKeysOf(target.skipModels ?? [])
+          for (const m of doc.tiers?.[topName]?.models ?? []) {
+            const p = parseRef(m)
+            if (p && !targetSkip.has(refKey(p))) resolved.add(refKey(p))
+          }
+          if (resolved.has(refKey(parsed))) return fail(`Model ${ref} is already in this tier's resolved list.`)
+          ;(target.addModels ??= []).push(ref)
+          added = true
+          return ok(`Added ${ref} (addModels) for ${ladder.label} tier "${topName}".`)
+        })
+        return added
+      }
+      const removeRow = async (kind: string, ref: string): Promise<boolean> => {
+        const fresh = await loadFresh()
+        if (!fresh) return false
+        let changed = false
+        if (kind === "inherited") {
+          const confirmed = await dialog.confirm({
+            title: "Skip inherited model",
+            message: `Skip ${ref} for ${ladder.label} in tier "${topName}"? This adds it to skipModels; the top-level tier is unchanged.`,
+          })
+          if (!confirmed) return false
+          await apply(fresh, (doc) => {
+            const target = entryOf(doc)
+            if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
+            const list: string[] = (target.skipModels ??= [])
+            if (!list.includes(ref)) list.push(ref)
+            changed = true
+            return ok(`Skipping ${ref} for ${ladder.label} tier "${topName}".`)
+          })
+          return changed
+        }
+        if (kind !== "own" && kind !== "added" && kind !== "skipped") return false
+        const listKey = kind === "own" ? "models" : kind === "added" ? "addModels" : "skipModels"
+        const confirmTitle =
+          kind === "own" ? "Remove own model" : kind === "added" ? "Remove added model" : "Stop skipping model"
+        const ownCount = ((ladder.get(fresh.doc)?.[index] as any)?.models ?? []).length
+        const confirmMessage =
+          kind === "own"
+            ? `Remove ${ref} from ${ladder.label}'s own models for "${topName}"?` +
+              (ownCount === 1
+                ? `\n\nThis is the last own model — afterwards this tier inherits the top-level models again.`
+                : "")
+            : kind === "added"
+              ? `Remove ${ref} from ${ladder.label}'s addModels for "${topName}"?`
+              : `Stop skipping ${ref} for ${ladder.label} in tier "${topName}"? It will come back from the inherited list.`
+        const confirmed = await dialog.confirm({ title: confirmTitle, message: confirmMessage })
+        if (!confirmed) return false
+        await apply(fresh, (doc) => {
+          const target = entryOf(doc)
+          if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
+          const list: string[] = target[listKey] ?? []
+          const at = list.indexOf(ref)
+          if (at < 0) return fail(`Model ${ref} is no longer in ${listKey} for this tier.`)
+          list.splice(at, 1)
+          if (list.length === 0) delete target[listKey]
+          else target[listKey] = list
+          changed = true
+          return ok(`Removed ${ref} (${listKey}) for ${ladder.label} tier "${topName}".`)
+        })
+        return changed
+      }
+      const removePickerModel = async (ref: string): Promise<boolean> => {
+        const fresh = await loadFresh()
+        if (!fresh) return false
+        const entryAt = ladder.get(fresh.doc)?.[index] as any
+        if (!entryAt) return false
+        const freshOwn: string[] = entryAt.models ?? []
+        const freshAdded: string[] = entryAt.addModels ?? []
+        const freshSkipped: string[] = entryAt.skipModels ?? []
+        if (parseModels(freshOwn).length > 0) {
+          if (freshOwn.includes(ref)) return removeRow("own", ref)
+          if (freshAdded.includes(ref)) return removeRow("added", ref)
+          return false
+        }
+        if (freshAdded.includes(ref)) return removeRow("added", ref)
+        const freshTopName = tierEntryName(entryAt, index)
+        const skipKeys = refKeysOf(freshSkipped)
+        const inheritedVisible = (fresh.doc.tiers?.[freshTopName]?.models ?? []).filter((m: string) => {
+          const p = parseRef(m)
+          return !skipKeys.has(p ? refKey(p) : m)
+        })
+        if (inheritedVisible.includes(ref)) return removeRow("inherited", ref)
+        if (freshSkipped.includes(ref)) return removeRow("skipped", ref)
+        return false
+      }
 
-      const sel = await dialog.select({
+      let sel = await dialog.select({
         title: hasOwn
           ? `${ladder.label} · ${topName} — own models win (${own.length})`
           : `${ladder.label} · ${topName} — no own models: inherits top-level tier "${topName}"`,
@@ -535,57 +765,55 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
           { title: tierPropLabel("startFrom", entry, topTier), value: "prop:startFrom" },
           { title: tierPropLabel("cooldownSeconds", entry, topTier), value: "prop:cooldownSeconds" },
           { title: tierPropLabel("disabled", entry, topTier), value: "prop:disabled" },
-          { title: "Add model…", value: "__add_model__" },
+          { title: "Add models…", value: "__add_model__" },
           { title: ladder.removeLabel, value: "__remove_ladder_tier__" },
         ],
-        actions: moveShortcutActions((value, dir) => {
-          const [kind, ...restParts] = value.split(":")
-          if (kind !== "own" && kind !== "added") return
-          pendingMove = {
-            listKey: kind === "own" ? "models" : "addModels",
-            ref: restParts.join(":"),
-            dir,
-          }
-          dialog.clear()
-        }),
+        actions: [
+          ...moveShortcutActions((value, dir) => {
+            const [kind, ...restParts] = value.split(":")
+            if (kind !== "own" && kind !== "added") return
+            pendingMove = {
+              listKey: kind === "own" ? "models" : "addModels",
+              ref: restParts.join(":"),
+              dir,
+            }
+            dialog.clear()
+          }),
+          removeShortcutAction((value) => {
+            const [kind] = value.split(":")
+            if (kind !== "own" && kind !== "added" && kind !== "skipped" && kind !== "inherited") return
+            pendingRemove = value
+            dialog.clear()
+          }),
+        ],
       })
       currentValue = undefined
       if (sel === undefined) {
-        if (!pendingMove) return
-        const { listKey, ref, dir } = pendingMove
-        pendingMove = undefined
-        currentValue = `${listKey === "models" ? "own" : "added"}:${ref}`
-        await applyMove(listKey, ref, dir)
-        continue
+        if (pendingMove) {
+          const { listKey, ref, dir } = pendingMove
+          pendingMove = undefined
+          currentValue = `${listKey === "models" ? "own" : "added"}:${ref}`
+          await applyMove(listKey, ref, dir)
+          continue
+        }
+        if (pendingRemove === undefined) return
+        sel = pendingRemove
+        pendingRemove = undefined
       }
 
       if (sel === "__add_model__") {
-        const ref = await pickModel()
-        if (ref === undefined) continue
-        await apply(loaded, (doc) => {
-          const target = entryOf(doc)
-          if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
-          // Schema semantics (resolveTiers): a non-empty own models list
-          // wins outright, so adds go there. With no own list the tier
-          // keeps inheriting and adds go to addModels (appended after
-          // skipModels) — inherited values are never materialized.
-          if (parseModels(target.models).length > 0) {
-            return addModelToList((target.models ??= []), ref, `${ladder.label}'s own models for "${topName}"`)
-          }
-          const parsed = parseRef(ref)
-          if (!parsed) return fail(`"${ref}" is not a valid model reference (provider/model[#variant]).`)
-          const resolved = refKeysOf(target.addModels ?? [])
-          const targetSkip = refKeysOf(target.skipModels ?? [])
-          for (const m of doc.tiers?.[topName]?.models ?? []) {
-            const p = parseRef(m)
-            if (p && !targetSkip.has(refKey(p))) resolved.add(refKey(p))
-          }
-          if (resolved.has(refKey(parsed))) {
-            return fail(`Model ${ref} is already in this tier's resolved list.`)
-          }
-          ;(target.addModels ??= []).push(ref)
-          return ok(`Added ${ref} (addModels) for ${ladder.label} tier "${topName}".`)
-        })
+        const included = new Set<string>()
+        const skipSet = refKeysOf(entry.skipModels ?? [])
+        for (const m of hasOwn ? own : inherited) {
+          const p = parseRef(m)
+          const key = p ? refKey(p) : m
+          if (!skipSet.has(key)) included.add(key)
+        }
+        for (const m of added) {
+          const p = parseRef(m)
+          included.add(p ? refKey(p) : m)
+        }
+        await pickModels({ included, add: addModelRef, remove: removePickerModel })
         continue
       }
 
@@ -611,63 +839,7 @@ export const runModelPoolEditor = async (ctx: TuiContextLike, store: ConfigStore
       }
 
       const [kind, ...rest] = sel.split(":")
-      const ref = rest.join(":")
-      const removeFrom = async (
-        listKey: "models" | "addModels" | "skipModels",
-        confirmTitle: string,
-        confirmMessage: string,
-      ) => {
-        const confirmed = await dialog.confirm({ title: confirmTitle, message: confirmMessage })
-        if (!confirmed) return
-        await apply(loaded, (doc) => {
-          const target = entryOf(doc)
-          if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
-          const list: string[] = target[listKey] ?? []
-          const at = list.indexOf(ref)
-          if (at < 0) return fail(`Model ${ref} is no longer in ${listKey} for this tier.`)
-          list.splice(at, 1)
-          if (list.length === 0) delete target[listKey]
-          else target[listKey] = list
-          return ok(`Removed ${ref} (${listKey}) for ${ladder.label} tier "${topName}".`)
-        })
-      }
-
-      if (kind === "own") {
-        await removeFrom(
-          "models",
-          "Remove own model",
-          `Remove ${ref} from ${ladder.label}'s own models for "${topName}"?` +
-            (own.length === 1
-              ? `\n\nThis is the last own model — afterwards this tier inherits the top-level models again.`
-              : ""),
-        )
-      } else if (kind === "added") {
-        await removeFrom(
-          "addModels",
-          "Remove added model",
-          `Remove ${ref} from ${ladder.label}'s addModels for "${topName}"?`,
-        )
-      } else if (kind === "skipped") {
-        await removeFrom(
-          "skipModels",
-          "Stop skipping model",
-          `Stop skipping ${ref} for ${ladder.label} in tier "${topName}"? It will come back from the inherited list.`,
-        )
-      } else if (kind === "inherited") {
-        const confirmed = await dialog.confirm({
-          title: "Skip inherited model",
-          message: `Skip ${ref} for ${ladder.label} in tier "${topName}"? This adds it to skipModels; the top-level tier is unchanged.`,
-        })
-        if (confirmed) {
-          await apply(loaded, (doc) => {
-            const target = entryOf(doc)
-            if (!target) return fail(`${ladder.label} tier ${index + 1} no longer exists.`)
-            const list: string[] = (target.skipModels ??= [])
-            if (!list.includes(ref)) list.push(ref)
-            return ok(`Skipping ${ref} for ${ladder.label} tier "${topName}".`)
-          })
-        }
-      }
+      await removeRow(kind, rest.join(":"))
     }
   }
 
